@@ -1,0 +1,14 @@
+version: 2
+
+linters:
+  enable:
+    - errcheck
+    - staticcheck
+    - govet
+
+linters-settings:
+  errcheck:
+    exclude-functions:
+      - fmt.Fprintf
+      - fmt.Printf
+      - fmt.Println
