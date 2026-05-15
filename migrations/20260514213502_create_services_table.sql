@@ -15,7 +15,7 @@ CREATE TABLE services (
   updated_at          TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
 
   CONSTRAINT fk_services_shop FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE CASCADE,
-  CONSTRAINT fk_services_category FOREIGN KEY (category_id) REFERENCES service_categories(id) ON DELETE SET NULL,
+  CONSTRAINT fk_services_category FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE SET NULL,
   CONSTRAINT ck_services_price CHECK (
     (min_price >= 0) AND
     (pricing_mode = 'fixed' AND max_price IS NULL) OR

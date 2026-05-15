@@ -16,7 +16,7 @@ CREATE TABLE booking_services (
   CONSTRAINT fk_booking_services_service FOREIGN KEY (service_id) REFERENCES services(id) ON DELETE SET NULL,
   CONSTRAINT ck_booking_services_type CHECK (service_type IN ('standard', 'diagnostic')),
   CONSTRAINT ck_booking_services_quantity CHECK (quantity > 0),
-  CONSTRAINT ck_booking_services_duration CHECK (estimated_duration > 0),
+  CONSTRAINT ck_booking_services_duration CHECK (estimated_duration > 0)
 );
 
 CREATE INDEX idx_booking_services_booking_id ON booking_services(booking_id);

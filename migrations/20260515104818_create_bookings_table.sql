@@ -15,7 +15,7 @@ CREATE TABLE bookings (
   created_at                TIMESTAMPTZ     NOT NULL DEFAULT now(),
   updated_at                TIMESTAMPTZ     NOT NULL DEFAULT now(),
 
-  CONSTRAINT fk_bookings_customer FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE,
+  CONSTRAINT fk_bookings_customer FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT fk_bookings_shop FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE CASCADE,
   CONSTRAINT ck_bookings_status CHECK (status IN ('pending', 'confirmed', 'rejected', 'completed', 'cancelled')),
   CONSTRAINT ck_bookings_type CHECK (type IN ('in_store', 'on_site')),
