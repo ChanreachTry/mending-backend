@@ -1,7 +1,4 @@
 -- +goose Up
-CREATE TYPE booking_type ENUM ('in_store', 'on_site');
-CREATE TYPE booking_status ENUM ('pending', 'confirmed', 'rejected', 'completed', 'cancelled');
-
 CREATE TABLE bookings (
   id                        UUID            PRIMARY KEY DEFAULT uuidv7(),
   customer_id               UUID            NOT NULL,

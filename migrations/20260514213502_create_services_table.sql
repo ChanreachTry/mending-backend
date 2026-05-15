@@ -1,8 +1,4 @@
 -- +goose Up
-CREATE TYPE pricing_mode AS ENUM ('fixed', 'range');
-CREATE TYPE service_type AS ENUM ('standard', 'diagnostic');
-CREATE TYPE service_mode AS ENUM ('in_store', 'on_site');
-
 CREATE TABLE services (
   id                  UUID            PRIMARY KEY DEFAULT uuidv7(),
   shop_id             UUID            NOT NULL,
@@ -32,6 +28,3 @@ CREATE INDEX idx_services_category_id ON services(category_id);
 
 -- +goose Down
 DROP TABLE services;
-DROP TYPE IF EXISTS pricing_mode;
-DROP TYPE IF EXISTS service_type;
-DROP TYPE IF EXISTS service_mode;

@@ -1,6 +1,4 @@
 -- +goose Up
-CREATE TYPE registration_status AS ENUM ('pending', 'approved', 'rejected');
-
 CREATE TABLE shop_registrations (
   id                UUID PRIMARY KEY DEFAULT uuidv7(),
   shop_id           UUID NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
@@ -20,4 +18,3 @@ ON shop_registrations(status);
 
 -- +goose Down
 DROP TABLE shop_registrations;
-DROP TYPE IF EXISTS registration_status;

@@ -1,6 +1,4 @@
 -- +goose Up
-CREATE TYPE auth_provider AS ENUM ('local', 'google');
-
 CREATE TABLE auth_accounts (
   id                  UUID          PRIMARY KEY DEFAULT uuidv7(),
   user_id             UUID          NOT NULL,
@@ -26,4 +24,3 @@ EXECUTE FUNCTION update_updated_at_column();
 
 -- +goose Down
 DROP TABLE auth_accounts;
-DROP TYPE IF EXISTS auth_provider;

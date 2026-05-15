@@ -1,6 +1,4 @@
 -- +goose Up
-CREATE TYPE service_type ENUM ('standard', 'diagnostic');
-
 CREATE TABLE booking_services (
   id                  UUID            PRIMARY KEY DEFAULT uuidv7(),
   booking_id          UUID            NOT NULL,

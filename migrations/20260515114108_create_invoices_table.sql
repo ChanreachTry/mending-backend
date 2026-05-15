@@ -1,6 +1,4 @@
 -- +goose Up
-CREATE TYPE invoice_status AS ENUM ('draft', 'finalized');
-
 CREATE TABLE invoices (
   id              UUID            PRIMARY KEY DEFAULT uuidv7(),
   booking_id      UUID            NOT NULL,
@@ -17,4 +15,3 @@ CREATE TABLE invoices (
 
 -- +goose Down
 DROP TABLE invoices;
-DROP TYPE invoice_status;

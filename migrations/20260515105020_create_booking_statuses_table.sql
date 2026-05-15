@@ -1,6 +1,4 @@
 -- +goose Up
-CREATE TYPE booking_status AS ENUM ('pending', 'confirmed', 'in_progress', 'completed', 'cancelled');
-
 CREATE TABLE booking_statuses (
   id            UUID              PRIMARY KEY DEFAULT uuidv7(),
   booking_id    UUID              NOT NULL,
@@ -19,4 +17,3 @@ CREATE INDEX idx_booking_statuses_changed_by ON booking_statuses(changed_by);
 
 -- +goose Down
 DROP TABLE booking_statuses;
-DROP TYPE booking_status;

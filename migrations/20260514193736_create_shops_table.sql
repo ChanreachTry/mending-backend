@@ -1,7 +1,4 @@
 -- +goose Up
-CREATE TYPE shop_status AS ENUM ('pending', 'approved', 'rejected');
-CREATE TYPE service_mode AS ENUM ('in_store', 'on_site', 'both');
-
 CREATE TABLE shops (
   id              UUID                    PRIMARY KEY DEFAULT uuidv7(),
   owner_id        UUID                    NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -16,7 +13,7 @@ CREATE TABLE shops (
   average_rating  DECIMAL(3, 2)           DEFAULT 0 CHECK (average_rating >= 0 AND average_rating <= 5),
   review_count    INTEGER                 DEFAULT 0,
   created_at      TIMESTAMPTZ             NOT NULL DEFAULT NOW(),
-  updated_at      TIMESTAMPTZ             NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ             NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX idx_shops_owner_id 
@@ -35,5 +32,3 @@ EXECUTE FUNCTION update_updated_at_column();
 
 -- +goose Down
 DROP TABLE shops;
-DROP TYPE IF EXISTS shop_status;
-DROP TYPE IF EXISTS service_mode;

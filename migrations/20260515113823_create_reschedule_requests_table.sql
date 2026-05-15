@@ -1,6 +1,4 @@
 -- +goose Up
-CREATE TYPE reschedule_status AS ENUM ('pending', 'approved', 'rejected');
-
 CREATE TABLE reschedule_requests (
   id                UUID                  PRIMARY KEY DEFAULT uuidv7(),
   booking_id        UUID                  NOT NULL,
@@ -21,4 +19,3 @@ CREATE TABLE reschedule_requests (
 
 -- +goose Down
 DROP TABLE reschedule_requests;
-DROP TYPE reschedule_status;
