@@ -2,8 +2,8 @@
 CREATE TABLE reschedule_requests (
   id                UUID                  PRIMARY KEY DEFAULT uuidv7(),
   booking_id        UUID                  NOT NULL,
-  requested_by      UUID                  NOT NULL,
-  responded_by      UUID,
+  requester_id      UUID                  NOT NULL,
+  responder_id      UUID,
   proposed_time     TIMESTAMPTZ           NOT NULL,
   reason            TEXT,
   reject_reason     TEXT,
@@ -12,10 +12,13 @@ CREATE TABLE reschedule_requests (
   created_at        TIMESTAMPTZ           NOT NULL DEFAULT NOW(),
 
   CONSTRAINT fk_reschedule_requests_booking FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
-  CONSTRAINT fk_reschedule_requests_user FOREIGN KEY (requested_by) REFERENCES users(id) ON DELETE SET NULL,
-  CONSTRAINT fk_reschedule_requests_responder FOREIGN KEY (responded_by) REFERENCES users(id) ON DELETE SET NULL,
-  CONSTRAINT ck_reschedule_requests_status CHECK (status IN ('pending', 'approved', 'rejected'))
+  CONSTRAINT fk_reschedule_requests_requester FOREIGN KEY (requester_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_reschedule_requests_responder FOREIGN KEY (responder_id) REFERENCES users(id) ON DELETE SET NULL
 );
+
+CREATE INDEX idx_reschedule_requests_booking_id ON reschedule_requests(booking_id);
+CREATE INDEX idx_reschedule_requests_requester_id ON reschedule_requests(requester_id);
+CREATE INDEX idx_reschedule_requests_status ON reschedule_requests(status);
 
 -- +goose Down
 DROP TABLE reschedule_requests;

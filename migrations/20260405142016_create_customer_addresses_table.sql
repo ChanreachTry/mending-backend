@@ -1,20 +1,21 @@
 -- +goose Up
 CREATE TABLE customer_addresses (
-  id            UUID            PRIMARY KEY DEFAULT uuidv7(),
-  user_id       UUID            NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  label         VARCHAR(50)     NOT NULL,
-  address_line  VARCHAR(255)    NOT NULL,
-  address_note  TEXT,
-  province      VARCHAR(100)    NOT NULL DEFAULT 'Phnom Penh',
-  latitude      DECIMAL(10, 8)  NOT NULL CHECK (latitude BETWEEN -90 AND 90),
-  longitude     DECIMAL(11, 8)  NOT NULL CHECK (longitude BETWEEN -180 AND 180),
-  is_default    BOOLEAN         NOT NULL DEFAULT FALSE,
-  created_at    TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
-  updated_at    TIMESTAMPTZ     NOT NULL DEFAULT NOW()
+  id              UUID              PRIMARY KEY DEFAULT uuidv7(),
+  user_id         UUID              NOT NULL,
+  label           VARCHAR(50)       NOT NULL,
+  address_line    TEXT              NOT NULL,
+  latitude        DECIMAL(10, 8)    NOT NULL,
+  longitude       DECIMAL(11, 8)    NOT NULL,
+  is_default      BOOLEAN           NOT NULL DEFAULT FALSE,
+  created_at      TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
+
+  CONSTRAINT fk_customer_addresses_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT uq_customer_addresses_user_label UNIQUE (user_id, label),
+  CONSTRAINT ck_customer_addresses_location CHECK (latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180)
 );
 
-CREATE INDEX idx_customer_addresses_user_id ON customer_addresses(user_id);
-CREATE UNIQUE INDEX idx_customer_addresses_user_id_default
+CREATE UNIQUE INDEX idx_customer_addresses_user_default
 ON customer_addresses(user_id)
 WHERE is_default;
 

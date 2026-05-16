@@ -6,10 +6,10 @@ CREATE TABLE booking_assignments (
   assigned_at       TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
 
   CONSTRAINT fk_booking_assignments_booking FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
-  CONSTRAINT fk_booking_assignments_technician FOREIGN KEY (technician_id) REFERENCES technicians(id) ON DELETE CASCADE
+  CONSTRAINT fk_booking_assignments_technician FOREIGN KEY (technician_id) REFERENCES technicians(id) ON DELETE CASCADE,
+  CONSTRAINT uq_booking_assignments_booking_technician UNIQUE (booking_id, technician_id)
 );
 
-CREATE INDEX idx_booking_assignments_booking_id ON booking_assignments(booking_id);
 CREATE INDEX idx_booking_assignments_technician_id ON booking_assignments(technician_id);
 
 -- +goose Down
