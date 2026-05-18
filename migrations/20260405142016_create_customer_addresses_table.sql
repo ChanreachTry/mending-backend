@@ -1,18 +1,16 @@
 -- +goose Up
 CREATE TABLE customer_addresses (
-  id              UUID              PRIMARY KEY DEFAULT uuidv7(),
-  user_id         UUID              NOT NULL,
-  label           VARCHAR(50)       NOT NULL,
-  address_line    TEXT              NOT NULL,
-  latitude        DECIMAL(10, 8)    NOT NULL,
-  longitude       DECIMAL(11, 8)    NOT NULL,
-  is_default      BOOLEAN           NOT NULL DEFAULT FALSE,
-  created_at      TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
-  updated_at      TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
+  id              UUID                      PRIMARY KEY DEFAULT uuidv7(),
+  user_id         UUID                      NOT NULL,
+  label           VARCHAR(50)               NOT NULL,
+  address_line    TEXT                      NOT NULL,
+  location        GEOGRAPHY(POINT, 4326)    NOT NULL,
+  is_default      BOOLEAN                   NOT NULL DEFAULT FALSE,
+  created_at      TIMESTAMPTZ               NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ               NOT NULL DEFAULT NOW(),
 
   CONSTRAINT fk_customer_addresses_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-  CONSTRAINT uq_customer_addresses_user_label UNIQUE (user_id, label),
-  CONSTRAINT ck_customer_addresses_location CHECK (latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180)
+  CONSTRAINT uq_customer_addresses_user_label UNIQUE (user_id, label)
 );
 
 CREATE UNIQUE INDEX idx_customer_addresses_user_default

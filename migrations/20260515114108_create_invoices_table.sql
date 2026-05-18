@@ -1,6 +1,9 @@
 -- +goose Up
+CREATE SEQUENCE invoices_code_seq START 1;
+
 CREATE TABLE invoices (
   id              UUID              PRIMARY KEY DEFAULT uuidv7(),
+  code            VARCHAR(20)       NOT NULL UNIQUE DEFAULT 'INV-' || TO_CHAR(NOW(), 'YYYYMMDD') || '-' || LPAD(nextval('invoices_code_seq')::text, 4, '0'),
   booking_id      UUID              NOT NULL UNIQUE,
   subtotal        NUMERIC(10, 2)    NOT NULL DEFAULT 0,
   discount        NUMERIC(10, 2)    NOT NULL DEFAULT 0,
@@ -20,3 +23,4 @@ EXECUTE FUNCTION update_updated_at_column();
 
 -- +goose Down
 DROP TABLE invoices;
+DROP SEQUENCE invoices_code_seq;

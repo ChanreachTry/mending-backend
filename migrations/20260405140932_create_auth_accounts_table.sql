@@ -9,7 +9,7 @@ CREATE TABLE auth_accounts (
   updated_at            TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
 
   CONSTRAINT fk_auth_accounts_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-  CONSTRAINT uq_auth_accounts_user_provider UNIQUE (user_id, provider),
+  CONSTRAINT uq_auth_accounts_user UNIQUE (user_id),
   CONSTRAINT uq_auth_accounts_provider_provider_user UNIQUE (provider, provider_user_id),
   CONSTRAINT ck_auth_accounts_provider_password CHECK (
     (provider = 'local'  AND password_hash IS NOT NULL) OR
