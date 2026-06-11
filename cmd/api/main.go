@@ -26,25 +26,32 @@ func run() error {
 		return err
 	}
 
-	logger, err := logger.New(&cfg.Server)
+	zaplogger, err := logger.New(&cfg.Server)
 	if err != nil {
 		log.Printf("failed to initialize logger: %v", err)
 		return err
 	}
 	defer func() {
-		_ = logger.Sync()
+		_ = zaplogger.Sync()
 	}()
 
-	database, err := db.New(context.Background(), &cfg.Database)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.Database.StartupTimeout)
+	defer cancel()
+
+	database, err := db.New(ctx, &cfg.Database)
 	if err != nil {
-		logger.Error("failed to connect to database", zap.Error(err))
+		zaplogger.Error("failed to connect to database", zap.Error(err))
 		return err
 	}
 	defer database.Close()
 
-	server := app.NewServer(cfg, database, logger)
+	server, err := app.NewServer(cfg, database, zaplogger)
+	if err != nil {
+		zaplogger.Error("failed to create server", zap.Error(err))
+		return err
+	}
 	if err := server.Run(); err != nil {
-		logger.Error("server exited with error", zap.Error(err))
+		zaplogger.Error("server exited with error", zap.Error(err))
 		return err
 	}
 

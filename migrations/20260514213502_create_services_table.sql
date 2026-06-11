@@ -11,7 +11,6 @@ CREATE TABLE services (
   service_type          service_type      NOT NULL,
   service_mode          service_mode      NOT NULL,
   estimated_duration    INTEGER           NOT NULL,
-  is_active             BOOLEAN           NOT NULL DEFAULT TRUE,
   created_at            TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
   updated_at            TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
 

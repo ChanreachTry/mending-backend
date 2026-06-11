@@ -45,8 +45,7 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) (S
 }
 
 const deleteAllUserSessions = `-- name: DeleteAllUserSessions :exec
-DELETE FROM sessions
-WHERE user_id = $1
+DELETE FROM sessions WHERE user_id = $1
 `
 
 func (q *Queries) DeleteAllUserSessions(ctx context.Context, userID uuid.UUID) error {
@@ -55,8 +54,7 @@ func (q *Queries) DeleteAllUserSessions(ctx context.Context, userID uuid.UUID) e
 }
 
 const deleteExpiredSessions = `-- name: DeleteExpiredSessions :exec
-DELETE FROM sessions
-WHERE expires_at < NOW()
+DELETE FROM sessions WHERE expires_at < NOW()
 `
 
 func (q *Queries) DeleteExpiredSessions(ctx context.Context) error {
@@ -65,8 +63,7 @@ func (q *Queries) DeleteExpiredSessions(ctx context.Context) error {
 }
 
 const deleteSession = `-- name: DeleteSession :exec
-DELETE FROM sessions
-WHERE token_hash = $1
+DELETE FROM sessions WHERE token_hash = $1
 `
 
 func (q *Queries) DeleteSession(ctx context.Context, tokenHash string) error {
@@ -75,57 +72,37 @@ func (q *Queries) DeleteSession(ctx context.Context, tokenHash string) error {
 }
 
 const getSessionByTokenHash = `-- name: GetSessionByTokenHash :one
-SELECT
-  s.id,
-  s.user_id,
-  s.token_hash,
-  s.expires_at,
-  s.created_at,
-  u.id AS user_id,
-  u.first_name,
-  u.last_name,
-  u.username,
-  u.email,
-  u.profile_image_url,
-  u.profile_complete
+SELECT s.id, s.user_id, s.token_hash, s.expires_at, s.created_at, u.id, u.full_name, u.username, u.email, u.phone_number, u.profile_image_url, u.is_email_verified, u.is_profile_complete, u.created_at, u.updated_at
 FROM sessions s
-JOIN users u ON s.user_id = u.id
+JOIN users u ON u.id = s.user_id
 WHERE s.token_hash = $1
-  AND s.expires_at > NOW()
 LIMIT 1
 `
 
 type GetSessionByTokenHashRow struct {
-	ID              uuid.UUID `json:"id"`
-	UserID          uuid.UUID `json:"user_id"`
-	TokenHash       string    `json:"token_hash"`
-	ExpiresAt       time.Time `json:"expires_at"`
-	CreatedAt       time.Time `json:"created_at"`
-	UserID_2        uuid.UUID `json:"user_id_2"`
-	FirstName       string    `json:"first_name"`
-	LastName        string    `json:"last_name"`
-	Username        string    `json:"username"`
-	Email           string    `json:"email"`
-	ProfileImageUrl string    `json:"profile_image_url"`
-	ProfileComplete bool      `json:"profile_complete"`
+	Session Session `json:"session"`
+	User    User    `json:"user"`
 }
 
 func (q *Queries) GetSessionByTokenHash(ctx context.Context, tokenHash string) (GetSessionByTokenHashRow, error) {
 	row := q.db.QueryRow(ctx, getSessionByTokenHash, tokenHash)
 	var i GetSessionByTokenHashRow
 	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.TokenHash,
-		&i.ExpiresAt,
-		&i.CreatedAt,
-		&i.UserID_2,
-		&i.FirstName,
-		&i.LastName,
-		&i.Username,
-		&i.Email,
-		&i.ProfileImageUrl,
-		&i.ProfileComplete,
+		&i.Session.ID,
+		&i.Session.UserID,
+		&i.Session.TokenHash,
+		&i.Session.ExpiresAt,
+		&i.Session.CreatedAt,
+		&i.User.ID,
+		&i.User.FullName,
+		&i.User.Username,
+		&i.User.Email,
+		&i.User.PhoneNumber,
+		&i.User.ProfileImageUrl,
+		&i.User.IsEmailVerified,
+		&i.User.IsProfileComplete,
+		&i.User.CreatedAt,
+		&i.User.UpdatedAt,
 	)
 	return i, err
 }

@@ -9,27 +9,124 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const completeUserProfile = `-- name: CompleteUserProfile :one
+UPDATE users SET
+  full_name           = $1,
+  phone_number        = $2,
+  profile_image_url   = $3,
+  is_profile_complete = TRUE
+WHERE id = $4
+RETURNING id, full_name, username, email, phone_number, profile_image_url, is_email_verified, is_profile_complete, created_at, updated_at
+`
+
+type CompleteUserProfileParams struct {
+	FullName        string      `json:"full_name"`
+	PhoneNumber     pgtype.Text `json:"phone_number"`
+	ProfileImageUrl pgtype.Text `json:"profile_image_url"`
+	ID              uuid.UUID   `json:"id"`
+}
+
+func (q *Queries) CompleteUserProfile(ctx context.Context, arg CompleteUserProfileParams) (User, error) {
+	row := q.db.QueryRow(ctx, completeUserProfile,
+		arg.FullName,
+		arg.PhoneNumber,
+		arg.ProfileImageUrl,
+		arg.ID,
+	)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.FullName,
+		&i.Username,
+		&i.Email,
+		&i.PhoneNumber,
+		&i.ProfileImageUrl,
+		&i.IsEmailVerified,
+		&i.IsProfileComplete,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const createUser = `-- name: CreateUser :one
+INSERT INTO users (
+  full_name,
+  username,
+  email,
+  phone_number,
+  profile_image_url,
+  is_email_verified,
+  is_profile_complete
+) VALUES (
+  $1,
+  $2,
+  $3,
+  $4,
+  $5,
+  $6,
+  $7
+)
+RETURNING id, full_name, username, email, phone_number, profile_image_url, is_email_verified, is_profile_complete, created_at, updated_at
+`
+
+type CreateUserParams struct {
+	FullName          string      `json:"full_name"`
+	Username          string      `json:"username"`
+	Email             pgtype.Text `json:"email"`
+	PhoneNumber       pgtype.Text `json:"phone_number"`
+	ProfileImageUrl   pgtype.Text `json:"profile_image_url"`
+	IsEmailVerified   bool        `json:"is_email_verified"`
+	IsProfileComplete bool        `json:"is_profile_complete"`
+}
+
+func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, error) {
+	row := q.db.QueryRow(ctx, createUser,
+		arg.FullName,
+		arg.Username,
+		arg.Email,
+		arg.PhoneNumber,
+		arg.ProfileImageUrl,
+		arg.IsEmailVerified,
+		arg.IsProfileComplete,
+	)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.FullName,
+		&i.Username,
+		&i.Email,
+		&i.PhoneNumber,
+		&i.ProfileImageUrl,
+		&i.IsEmailVerified,
+		&i.IsProfileComplete,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, first_name, last_name, username, email, email_verified, phone_number, profile_image_url, profile_complete, created_at, updated_at FROM users
+SELECT id, full_name, username, email, phone_number, profile_image_url, is_email_verified, is_profile_complete, created_at, updated_at FROM users
 WHERE email = $1
 LIMIT 1
 `
 
-func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error) {
+func (q *Queries) GetUserByEmail(ctx context.Context, email pgtype.Text) (User, error) {
 	row := q.db.QueryRow(ctx, getUserByEmail, email)
 	var i User
 	err := row.Scan(
 		&i.ID,
-		&i.FirstName,
-		&i.LastName,
+		&i.FullName,
 		&i.Username,
 		&i.Email,
-		&i.EmailVerified,
 		&i.PhoneNumber,
 		&i.ProfileImageUrl,
-		&i.ProfileComplete,
+		&i.IsEmailVerified,
+		&i.IsProfileComplete,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -37,7 +134,7 @@ func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error
 }
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, first_name, last_name, username, email, email_verified, phone_number, profile_image_url, profile_complete, created_at, updated_at FROM users
+SELECT id, full_name, username, email, phone_number, profile_image_url, is_email_verified, is_profile_complete, created_at, updated_at FROM users
 WHERE id = $1
 LIMIT 1
 `
@@ -47,14 +144,55 @@ func (q *Queries) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 	var i User
 	err := row.Scan(
 		&i.ID,
-		&i.FirstName,
-		&i.LastName,
+		&i.FullName,
 		&i.Username,
 		&i.Email,
-		&i.EmailVerified,
 		&i.PhoneNumber,
 		&i.ProfileImageUrl,
-		&i.ProfileComplete,
+		&i.IsEmailVerified,
+		&i.IsProfileComplete,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const markEmailVerified = `-- name: MarkEmailVerified :exec
+UPDATE users SET
+  is_email_verified = TRUE
+WHERE id = $1
+`
+
+func (q *Queries) MarkEmailVerified(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, markEmailVerified, id)
+	return err
+}
+
+const updateUserEmail = `-- name: UpdateUserEmail :one
+UPDATE users SET
+  email = $1,
+  is_email_verified = FALSE
+WHERE id = $2
+RETURNING id, full_name, username, email, phone_number, profile_image_url, is_email_verified, is_profile_complete, created_at, updated_at
+`
+
+type UpdateUserEmailParams struct {
+	Email pgtype.Text `json:"email"`
+	ID    uuid.UUID   `json:"id"`
+}
+
+func (q *Queries) UpdateUserEmail(ctx context.Context, arg UpdateUserEmailParams) (User, error) {
+	row := q.db.QueryRow(ctx, updateUserEmail, arg.Email, arg.ID)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.FullName,
+		&i.Username,
+		&i.Email,
+		&i.PhoneNumber,
+		&i.ProfileImageUrl,
+		&i.IsEmailVerified,
+		&i.IsProfileComplete,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -63,30 +201,25 @@ func (q *Queries) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 
 const updateUserProfile = `-- name: UpdateUserProfile :one
 UPDATE users SET
-  first_name        = $1,
-  last_name         = $2,
-  username          = $3,
-  phone_number      = $4,
-  profile_image_url = $5,
-  profile_complete  = TRUE,
-  updated_at        = NOW()
-WHERE id = $6
-RETURNING id, first_name, last_name, username, email, email_verified, phone_number, profile_image_url, profile_complete, created_at, updated_at
+  full_name           = $1,
+  username            = $2,
+  phone_number        = $3,
+  profile_image_url   = $4
+WHERE id = $5
+RETURNING id, full_name, username, email, phone_number, profile_image_url, is_email_verified, is_profile_complete, created_at, updated_at
 `
 
 type UpdateUserProfileParams struct {
-	FirstName       string    `json:"first_name"`
-	LastName        string    `json:"last_name"`
-	Username        string    `json:"username"`
-	PhoneNumber     string    `json:"phone_number"`
-	ProfileImageUrl string    `json:"profile_image_url"`
-	ID              uuid.UUID `json:"id"`
+	FullName        string      `json:"full_name"`
+	Username        string      `json:"username"`
+	PhoneNumber     pgtype.Text `json:"phone_number"`
+	ProfileImageUrl pgtype.Text `json:"profile_image_url"`
+	ID              uuid.UUID   `json:"id"`
 }
 
 func (q *Queries) UpdateUserProfile(ctx context.Context, arg UpdateUserProfileParams) (User, error) {
 	row := q.db.QueryRow(ctx, updateUserProfile,
-		arg.FirstName,
-		arg.LastName,
+		arg.FullName,
 		arg.Username,
 		arg.PhoneNumber,
 		arg.ProfileImageUrl,
@@ -95,85 +228,13 @@ func (q *Queries) UpdateUserProfile(ctx context.Context, arg UpdateUserProfilePa
 	var i User
 	err := row.Scan(
 		&i.ID,
-		&i.FirstName,
-		&i.LastName,
+		&i.FullName,
 		&i.Username,
 		&i.Email,
-		&i.EmailVerified,
 		&i.PhoneNumber,
 		&i.ProfileImageUrl,
-		&i.ProfileComplete,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const upsertUser = `-- name: UpsertUser :one
-INSERT INTO users (
-  first_name, 
-  last_name,
-  username,
-  email,
-  email_verified,
-  phone_number,
-  profile_image_url,
-  profile_complete
-) VALUES (
-  $1,
-  $2,
-  $3,
-  $4,
-  $5,
-  $6,
-  $7,
-  $8
-)
-ON CONFLICT (email) DO UPDATE SET
-  first_name        = EXCLUDED.first_name,
-  last_name         = EXCLUDED.last_name,
-  username          = EXCLUDED.username,
-  email_verified    = EXCLUDED.email_verified,
-  phone_number      = EXCLUDED.phone_number,
-  profile_image_url = EXCLUDED.profile_image_url,
-  profile_complete  = EXCLUDED.profile_complete,
-  updated_at        = NOW()
-RETURNING id, first_name, last_name, username, email, email_verified, phone_number, profile_image_url, profile_complete, created_at, updated_at
-`
-
-type UpsertUserParams struct {
-	FirstName       string `json:"first_name"`
-	LastName        string `json:"last_name"`
-	Username        string `json:"username"`
-	Email           string `json:"email"`
-	EmailVerified   bool   `json:"email_verified"`
-	PhoneNumber     string `json:"phone_number"`
-	ProfileImageUrl string `json:"profile_image_url"`
-	ProfileComplete bool   `json:"profile_complete"`
-}
-
-func (q *Queries) UpsertUser(ctx context.Context, arg UpsertUserParams) (User, error) {
-	row := q.db.QueryRow(ctx, upsertUser,
-		arg.FirstName,
-		arg.LastName,
-		arg.Username,
-		arg.Email,
-		arg.EmailVerified,
-		arg.PhoneNumber,
-		arg.ProfileImageUrl,
-		arg.ProfileComplete,
-	)
-	var i User
-	err := row.Scan(
-		&i.ID,
-		&i.FirstName,
-		&i.LastName,
-		&i.Username,
-		&i.Email,
-		&i.EmailVerified,
-		&i.PhoneNumber,
-		&i.ProfileImageUrl,
-		&i.ProfileComplete,
+		&i.IsEmailVerified,
+		&i.IsProfileComplete,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)

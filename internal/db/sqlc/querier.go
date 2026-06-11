@@ -8,23 +8,53 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Querier interface {
-	AssignRoleToUser(ctx context.Context, arg AssignRoleToUserParams) (UserRole, error)
+	AssignRoleToUser(ctx context.Context, arg AssignRoleToUserParams) error
+	CompleteUserProfile(ctx context.Context, arg CompleteUserProfileParams) (User, error)
+	CreateAuthAccount(ctx context.Context, arg CreateAuthAccountParams) error
+	CreateCustomerAddress(ctx context.Context, arg CreateCustomerAddressParams) (CreateCustomerAddressRow, error)
+	CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error)
+	CreateService(ctx context.Context, arg CreateServiceParams) (CreateServiceRow, error)
 	CreateSession(ctx context.Context, arg CreateSessionParams) (Session, error)
+	CreateShop(ctx context.Context, arg CreateShopParams) (uuid.UUID, error)
+	CreateShopCategory(ctx context.Context, arg CreateShopCategoryParams) error
+	CreateShopContact(ctx context.Context, arg CreateShopContactParams) error
+	CreateShopOperatingHour(ctx context.Context, arg CreateShopOperatingHourParams) error
+	CreateShopRegistration(ctx context.Context, arg CreateShopRegistrationParams) (ShopRegistration, error)
+	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
 	DeleteAllUserSessions(ctx context.Context, userID uuid.UUID) error
+	DeleteCustomerAddress(ctx context.Context, arg DeleteCustomerAddressParams) error
 	DeleteExpiredSessions(ctx context.Context) error
+	DeleteService(ctx context.Context, arg DeleteServiceParams) (int64, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
-	GetAuthAccountByProvider(ctx context.Context, arg GetAuthAccountByProviderParams) (AuthAccount, error)
+	GetAdminUsers(ctx context.Context) ([]GetAdminUsersRow, error)
+	GetAuthAccountByProvider(ctx context.Context, arg GetAuthAccountByProviderParams) (GetAuthAccountByProviderRow, error)
+	GetCustomerAddressByID(ctx context.Context, arg GetCustomerAddressByIDParams) (GetCustomerAddressByIDRow, error)
+	GetCustomerAddresses(ctx context.Context, userID uuid.UUID) ([]GetCustomerAddressesRow, error)
+	GetLocalAccountByUserID(ctx context.Context, userID uuid.UUID) (AuthAccount, error)
+	GetLocalAccountByUsername(ctx context.Context, username string) (AuthAccount, error)
 	GetRoleByName(ctx context.Context, name string) (Role, error)
+	GetServiceByID(ctx context.Context, arg GetServiceByIDParams) (GetServiceByIDRow, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (GetSessionByTokenHashRow, error)
-	GetUserByEmail(ctx context.Context, email string) (User, error)
+	GetUnreadNotificationCount(ctx context.Context, userID uuid.UUID) (int64, error)
+	GetUserByEmail(ctx context.Context, email pgtype.Text) (User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
-	GetUserRoles(ctx context.Context, userID uuid.UUID) ([]GetUserRolesRow, error)
+	GetUserRoles(ctx context.Context, userID uuid.UUID) ([]Role, error)
+	ListCategories(ctx context.Context) ([]Category, error)
+	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
+	ListShopServices(ctx context.Context, shopID uuid.UUID) ([]ListShopServicesRow, error)
+	MarkAllNotificationsRead(ctx context.Context, userID uuid.UUID) error
+	MarkEmailVerified(ctx context.Context, id uuid.UUID) error
+	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error
+	SetDefaultCustomerAddress(ctx context.Context, arg SetDefaultCustomerAddressParams) error
+	UpdateCustomerAddress(ctx context.Context, arg UpdateCustomerAddressParams) (UpdateCustomerAddressRow, error)
+	UpdatePasswordHash(ctx context.Context, arg UpdatePasswordHashParams) error
+	UpdateService(ctx context.Context, arg UpdateServiceParams) (int64, error)
+	UpdateUserEmail(ctx context.Context, arg UpdateUserEmailParams) (User, error)
 	UpdateUserProfile(ctx context.Context, arg UpdateUserProfileParams) (User, error)
-	UpsertAuthAccount(ctx context.Context, arg UpsertAuthAccountParams) (AuthAccount, error)
-	UpsertUser(ctx context.Context, arg UpsertUserParams) (User, error)
 }
 
 var _ Querier = (*Queries)(nil)

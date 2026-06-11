@@ -55,20 +55,481 @@ func (ns NullAuthProvider) Value() (driver.Value, error) {
 	return string(ns.AuthProvider), nil
 }
 
-type Address struct {
-	ID             uuid.UUID   `json:"id"`
-	UserID         uuid.UUID   `json:"user_id"`
-	Province       string      `json:"province"`
-	District       string      `json:"district"`
-	Commune        string      `json:"commune"`
-	Street         string      `json:"street"`
-	Building       string      `json:"building"`
-	Floor          pgtype.Text `json:"floor"`
-	AdditionalInfo string      `json:"additional_info"`
-	Label          string      `json:"label"`
-	IsDefault      bool        `json:"is_default"`
-	CreatedAt      time.Time   `json:"created_at"`
-	UpdatedAt      time.Time   `json:"updated_at"`
+type BookingServiceStatus string
+
+const (
+	BookingServiceStatusPending   BookingServiceStatus = "pending"
+	BookingServiceStatusRepairing BookingServiceStatus = "repairing"
+	BookingServiceStatusCompleted BookingServiceStatus = "completed"
+	BookingServiceStatusCancelled BookingServiceStatus = "cancelled"
+)
+
+func (e *BookingServiceStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = BookingServiceStatus(s)
+	case string:
+		*e = BookingServiceStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for BookingServiceStatus: %T", src)
+	}
+	return nil
+}
+
+type NullBookingServiceStatus struct {
+	BookingServiceStatus BookingServiceStatus `json:"booking_service_status"`
+	Valid                bool                 `json:"valid"` // Valid is true if BookingServiceStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullBookingServiceStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.BookingServiceStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.BookingServiceStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullBookingServiceStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.BookingServiceStatus), nil
+}
+
+type BookingStatus string
+
+const (
+	BookingStatusPending   BookingStatus = "pending"
+	BookingStatusConfirmed BookingStatus = "confirmed"
+	BookingStatusRejected  BookingStatus = "rejected"
+	BookingStatusCancelled BookingStatus = "cancelled"
+	BookingStatusAssigned  BookingStatus = "assigned"
+	BookingStatusOnTheWay  BookingStatus = "on_the_way"
+	BookingStatusArrived   BookingStatus = "arrived"
+	BookingStatusChecking  BookingStatus = "checking"
+	BookingStatusRepairing BookingStatus = "repairing"
+	BookingStatusCompleted BookingStatus = "completed"
+)
+
+func (e *BookingStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = BookingStatus(s)
+	case string:
+		*e = BookingStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for BookingStatus: %T", src)
+	}
+	return nil
+}
+
+type NullBookingStatus struct {
+	BookingStatus BookingStatus `json:"booking_status"`
+	Valid         bool          `json:"valid"` // Valid is true if BookingStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullBookingStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.BookingStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.BookingStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullBookingStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.BookingStatus), nil
+}
+
+type BookingType string
+
+const (
+	BookingTypeInStore BookingType = "in_store"
+	BookingTypeOnSite  BookingType = "on_site"
+)
+
+func (e *BookingType) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = BookingType(s)
+	case string:
+		*e = BookingType(s)
+	default:
+		return fmt.Errorf("unsupported scan type for BookingType: %T", src)
+	}
+	return nil
+}
+
+type NullBookingType struct {
+	BookingType BookingType `json:"booking_type"`
+	Valid       bool        `json:"valid"` // Valid is true if BookingType is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullBookingType) Scan(value interface{}) error {
+	if value == nil {
+		ns.BookingType, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.BookingType.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullBookingType) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.BookingType), nil
+}
+
+type ContactType string
+
+const (
+	ContactTypePhone ContactType = "phone"
+	ContactTypeEmail ContactType = "email"
+	ContactTypeUrl   ContactType = "url"
+)
+
+func (e *ContactType) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = ContactType(s)
+	case string:
+		*e = ContactType(s)
+	default:
+		return fmt.Errorf("unsupported scan type for ContactType: %T", src)
+	}
+	return nil
+}
+
+type NullContactType struct {
+	ContactType ContactType `json:"contact_type"`
+	Valid       bool        `json:"valid"` // Valid is true if ContactType is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullContactType) Scan(value interface{}) error {
+	if value == nil {
+		ns.ContactType, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.ContactType.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullContactType) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.ContactType), nil
+}
+
+type InvoiceStatus string
+
+const (
+	InvoiceStatusDraft     InvoiceStatus = "draft"
+	InvoiceStatusFinalized InvoiceStatus = "finalized"
+)
+
+func (e *InvoiceStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = InvoiceStatus(s)
+	case string:
+		*e = InvoiceStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for InvoiceStatus: %T", src)
+	}
+	return nil
+}
+
+type NullInvoiceStatus struct {
+	InvoiceStatus InvoiceStatus `json:"invoice_status"`
+	Valid         bool          `json:"valid"` // Valid is true if InvoiceStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullInvoiceStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.InvoiceStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.InvoiceStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullInvoiceStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.InvoiceStatus), nil
+}
+
+type PricingMode string
+
+const (
+	PricingModeFixed PricingMode = "fixed"
+	PricingModeRange PricingMode = "range"
+)
+
+func (e *PricingMode) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = PricingMode(s)
+	case string:
+		*e = PricingMode(s)
+	default:
+		return fmt.Errorf("unsupported scan type for PricingMode: %T", src)
+	}
+	return nil
+}
+
+type NullPricingMode struct {
+	PricingMode PricingMode `json:"pricing_mode"`
+	Valid       bool        `json:"valid"` // Valid is true if PricingMode is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullPricingMode) Scan(value interface{}) error {
+	if value == nil {
+		ns.PricingMode, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.PricingMode.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullPricingMode) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.PricingMode), nil
+}
+
+type RegistrationStatus string
+
+const (
+	RegistrationStatusPending  RegistrationStatus = "pending"
+	RegistrationStatusApproved RegistrationStatus = "approved"
+	RegistrationStatusRejected RegistrationStatus = "rejected"
+)
+
+func (e *RegistrationStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = RegistrationStatus(s)
+	case string:
+		*e = RegistrationStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for RegistrationStatus: %T", src)
+	}
+	return nil
+}
+
+type NullRegistrationStatus struct {
+	RegistrationStatus RegistrationStatus `json:"registration_status"`
+	Valid              bool               `json:"valid"` // Valid is true if RegistrationStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullRegistrationStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.RegistrationStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.RegistrationStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullRegistrationStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.RegistrationStatus), nil
+}
+
+type RescheduleStatus string
+
+const (
+	RescheduleStatusPending  RescheduleStatus = "pending"
+	RescheduleStatusApproved RescheduleStatus = "approved"
+	RescheduleStatusRejected RescheduleStatus = "rejected"
+)
+
+func (e *RescheduleStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = RescheduleStatus(s)
+	case string:
+		*e = RescheduleStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for RescheduleStatus: %T", src)
+	}
+	return nil
+}
+
+type NullRescheduleStatus struct {
+	RescheduleStatus RescheduleStatus `json:"reschedule_status"`
+	Valid            bool             `json:"valid"` // Valid is true if RescheduleStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullRescheduleStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.RescheduleStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.RescheduleStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullRescheduleStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.RescheduleStatus), nil
+}
+
+type ServiceMode string
+
+const (
+	ServiceModeInStore ServiceMode = "in_store"
+	ServiceModeOnSite  ServiceMode = "on_site"
+	ServiceModeBoth    ServiceMode = "both"
+)
+
+func (e *ServiceMode) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = ServiceMode(s)
+	case string:
+		*e = ServiceMode(s)
+	default:
+		return fmt.Errorf("unsupported scan type for ServiceMode: %T", src)
+	}
+	return nil
+}
+
+type NullServiceMode struct {
+	ServiceMode ServiceMode `json:"service_mode"`
+	Valid       bool        `json:"valid"` // Valid is true if ServiceMode is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullServiceMode) Scan(value interface{}) error {
+	if value == nil {
+		ns.ServiceMode, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.ServiceMode.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullServiceMode) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.ServiceMode), nil
+}
+
+type ServiceType string
+
+const (
+	ServiceTypeStandard   ServiceType = "standard"
+	ServiceTypeDiagnostic ServiceType = "diagnostic"
+)
+
+func (e *ServiceType) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = ServiceType(s)
+	case string:
+		*e = ServiceType(s)
+	default:
+		return fmt.Errorf("unsupported scan type for ServiceType: %T", src)
+	}
+	return nil
+}
+
+type NullServiceType struct {
+	ServiceType ServiceType `json:"service_type"`
+	Valid       bool        `json:"valid"` // Valid is true if ServiceType is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullServiceType) Scan(value interface{}) error {
+	if value == nil {
+		ns.ServiceType, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.ServiceType.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullServiceType) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.ServiceType), nil
+}
+
+type ShopStatus string
+
+const (
+	ShopStatusPending  ShopStatus = "pending"
+	ShopStatusApproved ShopStatus = "approved"
+	ShopStatusRejected ShopStatus = "rejected"
+)
+
+func (e *ShopStatus) Scan(src interface{}) error {
+	switch s := src.(type) {
+	case []byte:
+		*e = ShopStatus(s)
+	case string:
+		*e = ShopStatus(s)
+	default:
+		return fmt.Errorf("unsupported scan type for ShopStatus: %T", src)
+	}
+	return nil
+}
+
+type NullShopStatus struct {
+	ShopStatus ShopStatus `json:"shop_status"`
+	Valid      bool       `json:"valid"` // Valid is true if ShopStatus is not NULL
+}
+
+// Scan implements the Scanner interface.
+func (ns *NullShopStatus) Scan(value interface{}) error {
+	if value == nil {
+		ns.ShopStatus, ns.Valid = "", false
+		return nil
+	}
+	ns.Valid = true
+	return ns.ShopStatus.Scan(value)
+}
+
+// Value implements the driver Valuer interface.
+func (ns NullShopStatus) Value() (driver.Value, error) {
+	if !ns.Valid {
+		return nil, nil
+	}
+	return string(ns.ShopStatus), nil
 }
 
 type AuthAccount struct {
@@ -76,30 +537,193 @@ type AuthAccount struct {
 	UserID         uuid.UUID    `json:"user_id"`
 	Provider       AuthProvider `json:"provider"`
 	ProviderUserID string       `json:"provider_user_id"`
-	PasswordHash   string       `json:"password_hash"`
+	PasswordHash   pgtype.Text  `json:"password_hash"`
 	CreatedAt      time.Time    `json:"created_at"`
 	UpdatedAt      time.Time    `json:"updated_at"`
 }
 
-type Permission struct {
-	ID          uuid.UUID `json:"id"`
-	Resource    string    `json:"resource"`
-	Action      string    `json:"action"`
-	Description string    `json:"description"`
-	CreatedAt   time.Time `json:"created_at"`
+type Booking struct {
+	ID                     uuid.UUID     `json:"id"`
+	Code                   string        `json:"code"`
+	CustomerID             uuid.UUID     `json:"customer_id"`
+	ShopID                 uuid.UUID     `json:"shop_id"`
+	Type                   BookingType   `json:"type"`
+	Status                 BookingStatus `json:"status"`
+	ScheduledTime          time.Time     `json:"scheduled_time"`
+	TotalEstimatedDuration int32         `json:"total_estimated_duration"`
+	AddressLine            pgtype.Text   `json:"address_line"`
+	Location               interface{}   `json:"location"`
+	CancellationReason     pgtype.Text   `json:"cancellation_reason"`
+	CreatedAt              time.Time     `json:"created_at"`
+	UpdatedAt              time.Time     `json:"updated_at"`
+}
+
+type BookingAssignment struct {
+	ID           uuid.UUID `json:"id"`
+	BookingID    uuid.UUID `json:"booking_id"`
+	TechnicianID uuid.UUID `json:"technician_id"`
+	AssignedAt   time.Time `json:"assigned_at"`
+}
+
+type BookingImage struct {
+	ID         uuid.UUID `json:"id"`
+	BookingID  uuid.UUID `json:"booking_id"`
+	ImageUrl   string    `json:"image_url"`
+	UploadedAt time.Time `json:"uploaded_at"`
+}
+
+type BookingService struct {
+	ID                uuid.UUID            `json:"id"`
+	BookingID         uuid.UUID            `json:"booking_id"`
+	ServiceID         pgtype.UUID          `json:"service_id"`
+	ServiceName       string               `json:"service_name"`
+	PricingMode       PricingMode          `json:"pricing_mode"`
+	MinPrice          pgtype.Numeric       `json:"min_price"`
+	MaxPrice          pgtype.Numeric       `json:"max_price"`
+	ServiceType       ServiceType          `json:"service_type"`
+	Quantity          int32                `json:"quantity"`
+	EstimatedDuration int32                `json:"estimated_duration"`
+	CustomerNote      pgtype.Text          `json:"customer_note"`
+	Status            BookingServiceStatus `json:"status"`
+	IsAddon           bool                 `json:"is_addon"`
+	AddedAt           time.Time            `json:"added_at"`
+}
+
+type BookingStatusLog struct {
+	ID        uuid.UUID     `json:"id"`
+	BookingID uuid.UUID     `json:"booking_id"`
+	Status    BookingStatus `json:"status"`
+	Note      pgtype.Text   `json:"note"`
+	CreatedAt time.Time     `json:"created_at"`
+}
+
+type Category struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+}
+
+type CustomerAddress struct {
+	ID          uuid.UUID   `json:"id"`
+	UserID      uuid.UUID   `json:"user_id"`
+	Label       string      `json:"label"`
+	AddressLine string      `json:"address_line"`
+	Location    interface{} `json:"location"`
+	IsDefault   bool        `json:"is_default"`
+	CreatedAt   time.Time   `json:"created_at"`
+	UpdatedAt   time.Time   `json:"updated_at"`
+}
+
+type Invoice struct {
+	ID        uuid.UUID      `json:"id"`
+	Code      string         `json:"code"`
+	BookingID uuid.UUID      `json:"booking_id"`
+	Subtotal  pgtype.Numeric `json:"subtotal"`
+	Discount  pgtype.Numeric `json:"discount"`
+	Total     pgtype.Numeric `json:"total"`
+	Status    InvoiceStatus  `json:"status"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
+}
+
+type InvoiceItem struct {
+	ID        uuid.UUID      `json:"id"`
+	InvoiceID uuid.UUID      `json:"invoice_id"`
+	Name      string         `json:"name"`
+	Quantity  int32          `json:"quantity"`
+	UnitPrice pgtype.Numeric `json:"unit_price"`
+	SortOrder int32          `json:"sort_order"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
+}
+
+type Notification struct {
+	ID        uuid.UUID          `json:"id"`
+	UserID    uuid.UUID          `json:"user_id"`
+	Type      string             `json:"type"`
+	Title     string             `json:"title"`
+	Body      string             `json:"body"`
+	Metadata  []byte             `json:"metadata"`
+	ReadAt    pgtype.Timestamptz `json:"read_at"`
+	CreatedAt time.Time          `json:"created_at"`
+}
+
+type RepairReport struct {
+	ID        uuid.UUID   `json:"id"`
+	BookingID uuid.UUID   `json:"booking_id"`
+	Summary   pgtype.Text `json:"summary"`
+	CreatedAt time.Time   `json:"created_at"`
+	UpdatedAt time.Time   `json:"updated_at"`
+}
+
+type RepairReportImage struct {
+	ID               uuid.UUID   `json:"id"`
+	RepairReportID   uuid.UUID   `json:"repair_report_id"`
+	BookingServiceID uuid.UUID   `json:"booking_service_id"`
+	ImageUrl         string      `json:"image_url"`
+	Description      pgtype.Text `json:"description"`
+	UploadedAt       time.Time   `json:"uploaded_at"`
+}
+
+type RescheduleRequest struct {
+	ID              uuid.UUID          `json:"id"`
+	BookingID       uuid.UUID          `json:"booking_id"`
+	RequesterID     uuid.UUID          `json:"requester_id"`
+	ResponderID     pgtype.UUID        `json:"responder_id"`
+	ProposedTime    time.Time          `json:"proposed_time"`
+	Reason          pgtype.Text        `json:"reason"`
+	Status          RescheduleStatus   `json:"status"`
+	RejectionReason pgtype.Text        `json:"rejection_reason"`
+	RequestedAt     time.Time          `json:"requested_at"`
+	RespondedAt     pgtype.Timestamptz `json:"responded_at"`
+}
+
+type Review struct {
+	ID         uuid.UUID   `json:"id"`
+	BookingID  pgtype.UUID `json:"booking_id"`
+	ShopID     uuid.UUID   `json:"shop_id"`
+	ReviewerID pgtype.UUID `json:"reviewer_id"`
+	Rating     int16       `json:"rating"`
+	Comment    pgtype.Text `json:"comment"`
+	CreatedAt  time.Time   `json:"created_at"`
+	UpdatedAt  time.Time   `json:"updated_at"`
+}
+
+type ReviewImage struct {
+	ID         uuid.UUID `json:"id"`
+	ReviewID   uuid.UUID `json:"review_id"`
+	ImageUrl   string    `json:"image_url"`
+	SortOrder  int32     `json:"sort_order"`
+	UploadedAt time.Time `json:"uploaded_at"`
+}
+
+type ReviewReply struct {
+	ID        uuid.UUID `json:"id"`
+	ReviewID  uuid.UUID `json:"review_id"`
+	OwnerID   uuid.UUID `json:"owner_id"`
+	Comment   string    `json:"comment"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type Role struct {
-	ID          uuid.UUID `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
 }
 
-type RolePermission struct {
-	RoleID       uuid.UUID `json:"role_id"`
-	PermissionID uuid.UUID `json:"permission_id"`
-	CreatedAt    time.Time `json:"created_at"`
+type Service struct {
+	ID                uuid.UUID      `json:"id"`
+	ShopID            uuid.UUID      `json:"shop_id"`
+	CategoryID        uuid.UUID      `json:"category_id"`
+	Name              string         `json:"name"`
+	Description       pgtype.Text    `json:"description"`
+	PricingMode       PricingMode    `json:"pricing_mode"`
+	MinPrice          pgtype.Numeric `json:"min_price"`
+	MaxPrice          pgtype.Numeric `json:"max_price"`
+	ServiceType       ServiceType    `json:"service_type"`
+	ServiceMode       ServiceMode    `json:"service_mode"`
+	EstimatedDuration int32          `json:"estimated_duration"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
 type Session struct {
@@ -110,18 +734,87 @@ type Session struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type Shop struct {
+	ID              uuid.UUID      `json:"id"`
+	OwnerID         uuid.UUID      `json:"owner_id"`
+	Name            string         `json:"name"`
+	Description     pgtype.Text    `json:"description"`
+	ProfileImageUrl pgtype.Text    `json:"profile_image_url"`
+	CoverImageUrl   pgtype.Text    `json:"cover_image_url"`
+	AddressLine     string         `json:"address_line"`
+	Location        interface{}    `json:"location"`
+	Status          ShopStatus     `json:"status"`
+	ServiceMode     ServiceMode    `json:"service_mode"`
+	AverageRating   pgtype.Numeric `json:"average_rating"`
+	ReviewCount     int32          `json:"review_count"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+}
+
+type ShopCategory struct {
+	ShopID     uuid.UUID `json:"shop_id"`
+	CategoryID uuid.UUID `json:"category_id"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type ShopContact struct {
+	ID        uuid.UUID   `json:"id"`
+	ShopID    uuid.UUID   `json:"shop_id"`
+	Type      ContactType `json:"type"`
+	Label     pgtype.Text `json:"label"`
+	Value     string      `json:"value"`
+	SortOrder int32       `json:"sort_order"`
+}
+
+type ShopOperatingHour struct {
+	ID        uuid.UUID   `json:"id"`
+	ShopID    uuid.UUID   `json:"shop_id"`
+	DayOfWeek int16       `json:"day_of_week"`
+	OpenTime  pgtype.Time `json:"open_time"`
+	CloseTime pgtype.Time `json:"close_time"`
+	IsClosed  bool        `json:"is_closed"`
+}
+
+type ShopRegistration struct {
+	ID              uuid.UUID          `json:"id"`
+	ShopID          uuid.UUID          `json:"shop_id"`
+	SubmitterID     uuid.UUID          `json:"submitter_id"`
+	ReviewerID      pgtype.UUID        `json:"reviewer_id"`
+	Status          RegistrationStatus `json:"status"`
+	RejectionReason pgtype.Text        `json:"rejection_reason"`
+	SubmittedAt     time.Time          `json:"submitted_at"`
+	ReviewedAt      pgtype.Timestamptz `json:"reviewed_at"`
+}
+
+type Technician struct {
+	ID        uuid.UUID `json:"id"`
+	ShopID    uuid.UUID `json:"shop_id"`
+	UserID    uuid.UUID `json:"user_id"`
+	IsActive  bool      `json:"is_active"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type TechnicianSchedule struct {
+	ID           uuid.UUID   `json:"id"`
+	TechnicianID uuid.UUID   `json:"technician_id"`
+	DayOfWeek    int16       `json:"day_of_week"`
+	StartTime    pgtype.Time `json:"start_time"`
+	EndTime      pgtype.Time `json:"end_time"`
+	IsOff        bool        `json:"is_off"`
+}
+
 type User struct {
-	ID              uuid.UUID `json:"id"`
-	FirstName       string    `json:"first_name"`
-	LastName        string    `json:"last_name"`
-	Username        string    `json:"username"`
-	Email           string    `json:"email"`
-	EmailVerified   bool      `json:"email_verified"`
-	PhoneNumber     string    `json:"phone_number"`
-	ProfileImageUrl string    `json:"profile_image_url"`
-	ProfileComplete bool      `json:"profile_complete"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID                uuid.UUID   `json:"id"`
+	FullName          string      `json:"full_name"`
+	Username          string      `json:"username"`
+	Email             pgtype.Text `json:"email"`
+	PhoneNumber       pgtype.Text `json:"phone_number"`
+	ProfileImageUrl   pgtype.Text `json:"profile_image_url"`
+	IsEmailVerified   bool        `json:"is_email_verified"`
+	IsProfileComplete bool        `json:"is_profile_complete"`
+	CreatedAt         time.Time   `json:"created_at"`
+	UpdatedAt         time.Time   `json:"updated_at"`
 }
 
 type UserRole struct {

@@ -7,38 +7,13 @@ package sqlc
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const getAuthAccountByProvider = `-- name: GetAuthAccountByProvider :one
-SELECT id, user_id, provider, provider_user_id, password_hash, created_at, updated_at FROM auth_accounts
-WHERE provider = $1
-  AND provider_user_id = $2
-LIMIT 1
-`
-
-type GetAuthAccountByProviderParams struct {
-	Provider       AuthProvider `json:"provider"`
-	ProviderUserID string       `json:"provider_user_id"`
-}
-
-func (q *Queries) GetAuthAccountByProvider(ctx context.Context, arg GetAuthAccountByProviderParams) (AuthAccount, error) {
-	row := q.db.QueryRow(ctx, getAuthAccountByProvider, arg.Provider, arg.ProviderUserID)
-	var i AuthAccount
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.Provider,
-		&i.ProviderUserID,
-		&i.PasswordHash,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const upsertAuthAccount = `-- name: UpsertAuthAccount :one
+const createAuthAccount = `-- name: CreateAuthAccount :exec
 INSERT INTO auth_accounts (
   user_id,
   provider,
@@ -50,25 +25,74 @@ INSERT INTO auth_accounts (
   $3,
   $4
 )
-ON CONFLICT (provider, provider_user_id) DO UPDATE SET
-  updated_at       = NOW()
-RETURNING id, user_id, provider, provider_user_id, password_hash, created_at, updated_at
 `
 
-type UpsertAuthAccountParams struct {
+type CreateAuthAccountParams struct {
 	UserID         uuid.UUID    `json:"user_id"`
 	Provider       AuthProvider `json:"provider"`
 	ProviderUserID string       `json:"provider_user_id"`
-	PasswordHash   string       `json:"password_hash"`
+	PasswordHash   pgtype.Text  `json:"password_hash"`
 }
 
-func (q *Queries) UpsertAuthAccount(ctx context.Context, arg UpsertAuthAccountParams) (AuthAccount, error) {
-	row := q.db.QueryRow(ctx, upsertAuthAccount,
+func (q *Queries) CreateAuthAccount(ctx context.Context, arg CreateAuthAccountParams) error {
+	_, err := q.db.Exec(ctx, createAuthAccount,
 		arg.UserID,
 		arg.Provider,
 		arg.ProviderUserID,
 		arg.PasswordHash,
 	)
+	return err
+}
+
+const getAuthAccountByProvider = `-- name: GetAuthAccountByProvider :one
+SELECT
+  id,
+  user_id,
+  provider,
+  provider_user_id,
+  created_at,
+  updated_at
+FROM auth_accounts
+WHERE provider = $1 AND provider_user_id = $2
+LIMIT 1
+`
+
+type GetAuthAccountByProviderParams struct {
+	Provider       AuthProvider `json:"provider"`
+	ProviderUserID string       `json:"provider_user_id"`
+}
+
+type GetAuthAccountByProviderRow struct {
+	ID             uuid.UUID    `json:"id"`
+	UserID         uuid.UUID    `json:"user_id"`
+	Provider       AuthProvider `json:"provider"`
+	ProviderUserID string       `json:"provider_user_id"`
+	CreatedAt      time.Time    `json:"created_at"`
+	UpdatedAt      time.Time    `json:"updated_at"`
+}
+
+func (q *Queries) GetAuthAccountByProvider(ctx context.Context, arg GetAuthAccountByProviderParams) (GetAuthAccountByProviderRow, error) {
+	row := q.db.QueryRow(ctx, getAuthAccountByProvider, arg.Provider, arg.ProviderUserID)
+	var i GetAuthAccountByProviderRow
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Provider,
+		&i.ProviderUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getLocalAccountByUserID = `-- name: GetLocalAccountByUserID :one
+SELECT id, user_id, provider, provider_user_id, password_hash, created_at, updated_at FROM auth_accounts
+WHERE user_id = $1 AND provider = 'local'
+LIMIT 1
+`
+
+func (q *Queries) GetLocalAccountByUserID(ctx context.Context, userID uuid.UUID) (AuthAccount, error) {
+	row := q.db.QueryRow(ctx, getLocalAccountByUserID, userID)
 	var i AuthAccount
 	err := row.Scan(
 		&i.ID,
@@ -80,4 +104,42 @@ func (q *Queries) UpsertAuthAccount(ctx context.Context, arg UpsertAuthAccountPa
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getLocalAccountByUsername = `-- name: GetLocalAccountByUsername :one
+SELECT aa.id, aa.user_id, aa.provider, aa.provider_user_id, aa.password_hash, aa.created_at, aa.updated_at FROM auth_accounts aa
+JOIN users u ON u.id = aa.user_id
+WHERE aa.provider = 'local' AND u.username = $1
+LIMIT 1
+`
+
+func (q *Queries) GetLocalAccountByUsername(ctx context.Context, username string) (AuthAccount, error) {
+	row := q.db.QueryRow(ctx, getLocalAccountByUsername, username)
+	var i AuthAccount
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Provider,
+		&i.ProviderUserID,
+		&i.PasswordHash,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const updatePasswordHash = `-- name: UpdatePasswordHash :exec
+UPDATE auth_accounts
+SET password_hash = $1
+WHERE user_id = $2 AND provider = 'local'
+`
+
+type UpdatePasswordHashParams struct {
+	PasswordHash pgtype.Text `json:"password_hash"`
+	UserID       uuid.UUID   `json:"user_id"`
+}
+
+func (q *Queries) UpdatePasswordHash(ctx context.Context, arg UpdatePasswordHashParams) error {
+	_, err := q.db.Exec(ctx, updatePasswordHash, arg.PasswordHash, arg.UserID)
+	return err
 }

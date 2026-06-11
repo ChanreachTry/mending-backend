@@ -5,6 +5,7 @@ CREATE TABLE notifications (
   type          VARCHAR(100)    NOT NULL,
   title         VARCHAR(255)    NOT NULL,
   body          TEXT            NOT NULL,
+  metadata      JSONB,
   read_at       TIMESTAMPTZ,
   created_at    TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
 

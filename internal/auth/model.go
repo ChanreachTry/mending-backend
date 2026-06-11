@@ -7,21 +7,16 @@ import (
 )
 
 type User struct {
-	ID              uuid.UUID
-	FirstName       string
-	LastName        string
-	Username        string
-	Email           string
-	EmailVerified   bool
-	PhoneNumber     string
-	ProfileImageURL string
-	ProfileComplete bool
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-}
-
-func (u *User) FullName() string {
-	return u.FirstName + " " + u.LastName
+	ID                uuid.UUID
+	FullName          string
+	Username          string
+	Email             string
+	PhoneNumber       string
+	ProfileImageURL   string
+	IsEmailVerified   bool
+	IsProfileComplete bool
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 type AuthAccount struct {
@@ -29,6 +24,7 @@ type AuthAccount struct {
 	UserID         uuid.UUID
 	Provider       string
 	ProviderUserID string
+	PasswordHash   string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 }
@@ -41,51 +37,48 @@ type Session struct {
 	CreatedAt time.Time
 }
 
+func (s *Session) IsExpired() bool {
+	return time.Now().After(s.ExpiresAt)
+}
+
 type SessionWithUser struct {
 	Session *Session
 	User    *User
 }
 
-func (s *Session) IsExpired() bool {
-	return time.Now().After(s.ExpiresAt)
+type Role struct {
+	ID   uuid.UUID
+	Name string
 }
 
-type OAuthCallbackResult struct {
-	User         *User
+type CallbackResult struct {
 	AccessToken  string
 	RefreshToken string
+	Roles        []string
+	User         *User
 }
 
-type OnboardingInput struct {
-	UserID         uuid.UUID
-	FirstName      string
-	LastName       string
-	Username       string
-	PhoneNumber    string
-	Picture        string
-	Provider       string
-	ProviderUserID string
-	Email          string
-	EmailVerified  bool
+type AddressInput struct {
+	Label       string
+	AddressLine string
+	Latitude    float64
+	Longitude   float64
+}
+
+type CompleteProfileInput struct {
+	UserID          uuid.UUID
+	FullName        string
+	PhoneNumber     string
+	ProfileImageURL string
+	Address         AddressInput
+}
+
+type CompleteProfileResult struct {
+	AccessToken string
+	User        *User
 }
 
 type TokenRefreshResult struct {
 	AccessToken  string
 	RefreshToken string
-}
-
-type Role struct {
-	ID          uuid.UUID
-	Name        string
-	Description string
-}
-
-type PendingUser struct {
-	Provider       string
-	ProviderUserID string
-	Email          string
-	EmailVerified  bool
-	FirstName      string
-	LastName       string
-	Picture        string
 }

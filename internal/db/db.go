@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ChanreachTry/mending-backend/internal/config"
+	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
 )
 
 type DB struct {
-	Pool *pgxpool.Pool
+	pool *pgxpool.Pool
 }
 
 func New(ctx context.Context, cfg *config.DatabaseConfig) (*DB, error) {
@@ -36,13 +38,21 @@ func New(ctx context.Context, cfg *config.DatabaseConfig) (*DB, error) {
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 
-	return &DB{Pool: pool}, nil
+	return &DB{pool: pool}, nil
 }
 
 func (db *DB) Close() {
-	db.Pool.Close()
+	db.pool.Close()
 }
 
 func (db *DB) Ping(ctx context.Context) error {
-	return db.Pool.Ping(ctx)
+	return db.pool.Ping(ctx)
+}
+
+func (db *DB) Queries() *sqlc.Queries {
+	return sqlc.New(db.pool)
+}
+
+func (db *DB) Pool() *pgxpool.Pool {
+	return db.pool
 }

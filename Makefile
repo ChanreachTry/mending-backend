@@ -19,16 +19,12 @@ run: ## Run the application
 migrate-up: ## Apply all up migrations
 	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" up
 
-.PHNOY: migrate-up-to
+.PHONY: migrate-up-to
 migrate-up-to: ## Apply up migrations up to a specific version (usage: make migrate-up-to version=your_migration_version)
 ifndef version
 	$(error Migration version is required. Usage: make migrate-up-to version=your_migration_version)
 endif
 	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" up-to $(version)
-
-.PHONY: migrate-down
-migrate-down: ## Apply all down migrations
-	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" down
 
 .PHONY: migrate-down-to
 migrate-down-to: ## Apply down migrations down to a specific version (usage: make migrate-down-to version=your_migration_version)
@@ -46,7 +42,7 @@ migrate-rollback: ## Rollback the last applied migration
 	goose -dir $(MIGRATIONS_DIR) postgres "$(DATABASE_URL)" down
 
 .PHONY: migrate-reset
-migrate-reset: ## Reset the database by applying all down migrations and then all up migrations
+migrate-reset: ## Reset the database by rolling back all migrations (WARNING: This will erase all data in the database)
 ifeq ($(APP_ENV), production)
 	$(error "Cannot reset database in production environment")
 endif

@@ -17,12 +17,14 @@ import (
 type Server struct {
 	server *http.Server
 	cfg    *config.Config
-	db     *db.DB
 	logger *zap.Logger
 }
 
-func NewServer(cfg *config.Config, database *db.DB, logger *zap.Logger) *Server {
-	router := NewRouter(cfg, database, logger)
+func NewServer(cfg *config.Config, database *db.DB, logger *zap.Logger) (*Server, error) {
+	router, err := NewRouter(cfg, database, logger)
+	if err != nil {
+		return nil, fmt.Errorf("create router: %w", err)
+	}
 
 	return &Server{
 		server: &http.Server{
@@ -33,14 +35,12 @@ func NewServer(cfg *config.Config, database *db.DB, logger *zap.Logger) *Server 
 			IdleTimeout:  cfg.Server.IdleTimeout,
 		},
 		cfg:    cfg,
-		db:     database,
 		logger: logger,
-	}
+	}, nil
 }
 
 func (s *Server) Run() error {
 	errCh := make(chan error, 1)
-
 	go s.startHTTPServer(errCh)
 
 	quit := make(chan os.Signal, 1)

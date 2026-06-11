@@ -1,19 +1,36 @@
 package app
 
 import (
+	"fmt"
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
+	"github.com/ChanreachTry/mending-backend/internal/admin"
+	"github.com/ChanreachTry/mending-backend/internal/auth"
+	"github.com/ChanreachTry/mending-backend/internal/booking"
+	"github.com/ChanreachTry/mending-backend/internal/invoice"
+	"github.com/ChanreachTry/mending-backend/internal/review"
+	"github.com/ChanreachTry/mending-backend/internal/task"
 	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/db"
+	"github.com/ChanreachTry/mending-backend/internal/email"
 	"github.com/ChanreachTry/mending-backend/internal/middleware"
+	"github.com/ChanreachTry/mending-backend/internal/notification"
+	"github.com/ChanreachTry/mending-backend/internal/profile"
+	"github.com/ChanreachTry/mending-backend/internal/shop"
+	"github.com/ChanreachTry/mending-backend/internal/storage"
+	"github.com/ChanreachTry/mending-backend/internal/technician"
+	"github.com/ChanreachTry/mending-backend/internal/upload"
 )
 
 type Router struct {
 	engine *gin.Engine
+	logger *zap.Logger
 }
 
-func NewRouter(cfg *config.Config, database *db.DB, logger *zap.Logger) *Router {
+func NewRouter(cfg *config.Config, database *db.DB, logger *zap.Logger) (*Router, error) {
 	switch cfg.Server.Env {
 	case "production":
 		gin.SetMode(gin.ReleaseMode)
@@ -24,12 +41,65 @@ func NewRouter(cfg *config.Config, database *db.DB, logger *zap.Logger) *Router 
 	}
 
 	engine := gin.New()
+	engine.Use(middleware.Recovery(logger))
+	engine.Use(middleware.RequestLogger(logger))
+	engine.Use(middleware.CORS(&cfg.Server))
 
-	r := &Router{engine: engine}
-	r.engine.Use(middleware.Recovery(logger))
-	r.engine.Use(middleware.RequestLogger(logger))
+	r := &Router{engine: engine, logger: logger}
+	if err := r.registerRoutes(cfg, database); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
 
-	return r
+func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
+	r.engine.GET("/health", func(c *gin.Context) {
+		if err := database.Ping(c.Request.Context()); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database connection failed"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	store, err := storage.New(&cfg.Storage)
+	if err != nil {
+		return fmt.Errorf("create storage client: %w", err)
+	}
+
+	mailer := email.New(&cfg.Email)
+	hub := notification.NewHub()
+
+	queries := database.Queries()
+	requireAuth := middleware.RequireAuth(&cfg.Auth)
+	requireCustomerRole := middleware.RequireRole("customer")
+	limiters := auth.RouteLimiters{
+		AdminLogin:  middleware.RateLimit(5),
+		OAuthRedeem: middleware.RateLimit(10),
+		OAuthInit:   middleware.RateLimit(20),
+		Refresh:     middleware.RateLimit(30),
+	}
+	api := r.engine.Group("/api/v1")
+
+	authSvc, err := auth.RegisterRoutes(api.Group("/auth"), database.Pool(), cfg, store, r.logger, requireAuth, requireCustomerRole, limiters)
+	if err != nil {
+		return fmt.Errorf("register auth routes: %w", err)
+	}
+
+	shopGrp := api.Group("/shop")
+	shop.RegisterRoutes(shopGrp, database, authSvc, hub, mailer, store, r.logger, requireAuth)
+	technician.RegisterRoutes(shopGrp, database, cfg, mailer, r.logger, requireAuth)
+	booking.RegisterRoutes(api, shopGrp, database, hub, r.logger, requireAuth)
+	task.RegisterRoutes(api, database, hub, r.logger, requireAuth)
+	invoice.RegisterRoutes(api, database, r.logger, requireAuth)
+	review.RegisterRoutes(api, database, store, r.logger, requireAuth)
+	admin.RegisterRoutes(api.Group("/admin"), database, hub, mailer, r.logger, requireAuth)
+	notification.RegisterRoutes(api.Group("/notifications"), hub, queries, r.logger, requireAuth)
+	profile.RegisterRoutes(api.Group("/profile"), queries, cfg, mailer, store, r.logger, requireAuth)
+
+	uploadHandler := upload.NewHandler(store, r.logger)
+	api.POST("/upload", requireAuth, uploadHandler.UploadImage)
+
+	return nil
 }
 
 func (r *Router) Engine() *gin.Engine {

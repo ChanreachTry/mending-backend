@@ -3,9 +3,10 @@ package middleware
 import (
 	"time"
 
-	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+
+	"github.com/ChanreachTry/mending-backend/internal/config"
 )
 
 func CORS(cfg *config.ServerConfig) gin.HandlerFunc {

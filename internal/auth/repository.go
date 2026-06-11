@@ -5,24 +5,26 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
 )
 
 type Repository interface {
-	UpsertUser(ctx context.Context, arg sqlc.UpsertUserParams) (*User, error)
+	CreateUser(ctx context.Context, arg sqlc.CreateUserParams) (*User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
-	UpdateUserProfile(ctx context.Context, arg sqlc.UpdateUserProfileParams) (*User, error)
+	CompleteCustomerProfile(ctx context.Context, profile sqlc.CompleteUserProfileParams, address sqlc.CreateCustomerAddressParams) (*User, error)
 
-	UpsertAuthAccount(ctx context.Context, arg sqlc.UpsertAuthAccountParams) (*AuthAccount, error)
+	CreateAuthAccount(ctx context.Context, arg sqlc.CreateAuthAccountParams) error
 	GetAuthAccountByProvider(ctx context.Context, arg sqlc.GetAuthAccountByProviderParams) (*AuthAccount, error)
+	GetLocalAccountByUsername(ctx context.Context, username string) (*AuthAccount, error)
 
 	CreateSession(ctx context.Context, arg sqlc.CreateSessionParams) (*Session, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (*SessionWithUser, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	DeleteAllUserSessions(ctx context.Context, userID uuid.UUID) error
-	DeleteExpiredSessions(ctx context.Context) error
 
 	GetRoleByName(ctx context.Context, name string) (*Role, error)
 	AssignRoleToUser(ctx context.Context, userID, roleID uuid.UUID) error
@@ -30,17 +32,18 @@ type Repository interface {
 }
 
 type repository struct {
+	pool    *pgxpool.Pool
 	queries *sqlc.Queries
 }
 
-func NewRepository(queries *sqlc.Queries) Repository {
-	return &repository{queries: queries}
+func NewRepository(pool *pgxpool.Pool) Repository {
+	return &repository{pool: pool, queries: sqlc.New(pool)}
 }
 
-func (r *repository) UpsertUser(ctx context.Context, arg sqlc.UpsertUserParams) (*User, error) {
-	user, err := r.queries.UpsertUser(ctx, arg)
+func (r *repository) CreateUser(ctx context.Context, arg sqlc.CreateUserParams) (*User, error) {
+	user, err := r.queries.CreateUser(ctx, arg)
 	if err != nil {
-		return nil, fmt.Errorf("upsert user: %w", err)
+		return nil, fmt.Errorf("create user: %w", err)
 	}
 	return userFromDB(user), nil
 }
@@ -48,41 +51,72 @@ func (r *repository) UpsertUser(ctx context.Context, arg sqlc.UpsertUserParams) 
 func (r *repository) GetUserByID(ctx context.Context, id uuid.UUID) (*User, error) {
 	user, err := r.queries.GetUserByID(ctx, id)
 	if err != nil {
-		return nil, fmt.Errorf("get user by ID: %w", err)
+		return nil, fmt.Errorf("get user by id: %w", err)
 	}
 	return userFromDB(user), nil
 }
 
 func (r *repository) GetUserByEmail(ctx context.Context, email string) (*User, error) {
-	user, err := r.queries.GetUserByEmail(ctx, email)
+	user, err := r.queries.GetUserByEmail(ctx, pgtype.Text{String: email, Valid: true})
 	if err != nil {
 		return nil, fmt.Errorf("get user by email: %w", err)
 	}
 	return userFromDB(user), nil
 }
 
-func (r *repository) UpdateUserProfile(ctx context.Context, arg sqlc.UpdateUserProfileParams) (*User, error) {
-	user, err := r.queries.UpdateUserProfile(ctx, arg)
+func (r *repository) CompleteCustomerProfile(ctx context.Context, profile sqlc.CompleteUserProfileParams, address sqlc.CreateCustomerAddressParams) (*User, error) {
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("update user profile: %w", err)
+		return nil, fmt.Errorf("begin tx: %w", err)
 	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	q := sqlc.New(tx)
+
+	user, err := q.CompleteUserProfile(ctx, profile)
+	if err != nil {
+		return nil, fmt.Errorf("complete user profile: %w", err)
+	}
+
+	if _, err := q.CreateCustomerAddress(ctx, address); err != nil {
+		return nil, fmt.Errorf("create customer address: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit tx: %w", err)
+	}
+
 	return userFromDB(user), nil
 }
 
-func (r *repository) UpsertAuthAccount(ctx context.Context, arg sqlc.UpsertAuthAccountParams) (*AuthAccount, error) {
-	account, err := r.queries.UpsertAuthAccount(ctx, arg)
-	if err != nil {
-		return nil, fmt.Errorf("upsert auth account: %w", err)
+func (r *repository) CreateAuthAccount(ctx context.Context, arg sqlc.CreateAuthAccountParams) error {
+	if err := r.queries.CreateAuthAccount(ctx, arg); err != nil {
+		return fmt.Errorf("create auth account: %w", err)
 	}
-	return authAccountFromDB(account), nil
+	return nil
+}
+
+func (r *repository) GetLocalAccountByUsername(ctx context.Context, username string) (*AuthAccount, error) {
+	row, err := r.queries.GetLocalAccountByUsername(ctx, username)
+	if err != nil {
+		return nil, fmt.Errorf("get local account by username: %w", err)
+	}
+	return authAccountFromDB(row), nil
 }
 
 func (r *repository) GetAuthAccountByProvider(ctx context.Context, arg sqlc.GetAuthAccountByProviderParams) (*AuthAccount, error) {
-	account, err := r.queries.GetAuthAccountByProvider(ctx, arg)
+	row, err := r.queries.GetAuthAccountByProvider(ctx, arg)
 	if err != nil {
 		return nil, fmt.Errorf("get auth account by provider: %w", err)
 	}
-	return authAccountFromDB(account), nil
+	return &AuthAccount{
+		ID:             row.ID,
+		UserID:         row.UserID,
+		Provider:       string(row.Provider),
+		ProviderUserID: row.ProviderUserID,
+		CreatedAt:      row.CreatedAt,
+		UpdatedAt:      row.UpdatedAt,
+	}, nil
 }
 
 func (r *repository) CreateSession(ctx context.Context, arg sqlc.CreateSessionParams) (*Session, error) {
@@ -94,11 +128,14 @@ func (r *repository) CreateSession(ctx context.Context, arg sqlc.CreateSessionPa
 }
 
 func (r *repository) GetSessionByTokenHash(ctx context.Context, tokenHash string) (*SessionWithUser, error) {
-	session, err := r.queries.GetSessionByTokenHash(ctx, tokenHash)
+	row, err := r.queries.GetSessionByTokenHash(ctx, tokenHash)
 	if err != nil {
 		return nil, fmt.Errorf("get session by token hash: %w", err)
 	}
-	return sessionWithUserFromDB(session), nil
+	return &SessionWithUser{
+		Session: sessionFromDB(row.Session),
+		User:    userFromDB(row.User),
+	}, nil
 }
 
 func (r *repository) DeleteSession(ctx context.Context, tokenHash string) error {
@@ -115,27 +152,16 @@ func (r *repository) DeleteAllUserSessions(ctx context.Context, userID uuid.UUID
 	return nil
 }
 
-func (r *repository) DeleteExpiredSessions(ctx context.Context) error {
-	if err := r.queries.DeleteExpiredSessions(ctx); err != nil {
-		return fmt.Errorf("delete expired sessions: %w", err)
-	}
-	return nil
-}
-
 func (r *repository) GetRoleByName(ctx context.Context, name string) (*Role, error) {
 	role, err := r.queries.GetRoleByName(ctx, name)
 	if err != nil {
 		return nil, fmt.Errorf("get role by name: %w", err)
 	}
-	return &Role{
-		ID:          role.ID,
-		Name:        role.Name,
-		Description: role.Description,
-	}, nil
+	return &Role{ID: role.ID, Name: role.Name}, nil
 }
 
 func (r *repository) AssignRoleToUser(ctx context.Context, userID, roleID uuid.UUID) error {
-	if _, err := r.queries.AssignRoleToUser(ctx, sqlc.AssignRoleToUserParams{
+	if err := r.queries.AssignRoleToUser(ctx, sqlc.AssignRoleToUserParams{
 		UserID: userID,
 		RoleID: roleID,
 	}); err != nil {
@@ -145,74 +171,57 @@ func (r *repository) AssignRoleToUser(ctx context.Context, userID, roleID uuid.U
 }
 
 func (r *repository) GetUserRoles(ctx context.Context, userID uuid.UUID) ([]Role, error) {
-	roles, err := r.queries.GetUserRoles(ctx, userID)
+	rows, err := r.queries.GetUserRoles(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("get user roles: %w", err)
 	}
-	result := make([]Role, len(roles))
-	for i, role := range roles {
-		result[i] = Role{
-			ID:          role.ID,
-			Name:        role.Name,
-			Description: role.Description,
-		}
+	roles := make([]Role, len(rows))
+	for i, row := range rows {
+		roles[i] = Role{ID: row.ID, Name: row.Name}
 	}
-	return result, nil
+	return roles, nil
 }
 
-func userFromDB(user sqlc.User) *User {
-	return &User{
-		ID:              user.ID,
-		FirstName:       user.FirstName,
-		LastName:        user.LastName,
-		Username:        user.Username,
-		Email:           user.Email,
-		EmailVerified:   user.EmailVerified,
-		PhoneNumber:     user.PhoneNumber,
-		ProfileImageURL: user.ProfileImageUrl,
-		ProfileComplete: user.ProfileComplete,
-		CreatedAt:       user.CreatedAt,
-		UpdatedAt:       user.UpdatedAt,
-	}
-}
-
-func authAccountFromDB(account sqlc.AuthAccount) *AuthAccount {
+func authAccountFromDB(a sqlc.AuthAccount) *AuthAccount {
 	return &AuthAccount{
-		ID:             account.ID,
-		UserID:         account.UserID,
-		Provider:       string(account.Provider),
-		ProviderUserID: account.ProviderUserID,
-		CreatedAt:      account.CreatedAt,
+		ID:             a.ID,
+		UserID:         a.UserID,
+		Provider:       string(a.Provider),
+		ProviderUserID: a.ProviderUserID,
+		PasswordHash:   a.PasswordHash.String,
+		CreatedAt:      a.CreatedAt,
+		UpdatedAt:      a.UpdatedAt,
 	}
 }
 
-func sessionFromDB(session sqlc.Session) *Session {
+func userFromDB(u sqlc.User) *User {
+	return &User{
+		ID:                u.ID,
+		FullName:          u.FullName,
+		Username:          u.Username,
+		Email:             u.Email.String,
+		PhoneNumber:       u.PhoneNumber.String,
+		ProfileImageURL:   u.ProfileImageUrl.String,
+		IsEmailVerified:   u.IsEmailVerified,
+		IsProfileComplete: u.IsProfileComplete,
+		CreatedAt:         u.CreatedAt,
+		UpdatedAt:         u.UpdatedAt,
+	}
+}
+
+func sessionFromDB(s sqlc.Session) *Session {
 	return &Session{
-		ID:        session.ID,
-		UserID:    session.UserID,
-		TokenHash: session.TokenHash,
-		ExpiresAt: session.ExpiresAt,
-		CreatedAt: session.CreatedAt,
+		ID:        s.ID,
+		UserID:    s.UserID,
+		TokenHash: s.TokenHash,
+		ExpiresAt: s.ExpiresAt,
+		CreatedAt: s.CreatedAt,
 	}
 }
 
-func sessionWithUserFromDB(session sqlc.GetSessionByTokenHashRow) *SessionWithUser {
-	return &SessionWithUser{
-		Session: &Session{
-			ID:        session.ID,
-			UserID:    session.UserID,
-			TokenHash: session.TokenHash,
-			ExpiresAt: session.ExpiresAt,
-			CreatedAt: session.CreatedAt,
-		},
-		User: &User{
-			ID:              session.UserID_2,
-			FirstName:       session.FirstName,
-			LastName:        session.LastName,
-			Username:        session.Username,
-			Email:           session.Email,
-			ProfileImageURL: session.ProfileImageUrl,
-			ProfileComplete: session.ProfileComplete,
-		},
+func toNullText(s string) pgtype.Text {
+	if s == "" {
+		return pgtype.Text{Valid: false}
 	}
+	return pgtype.Text{String: s, Valid: true}
 }

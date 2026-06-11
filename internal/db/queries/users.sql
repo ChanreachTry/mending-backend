@@ -1,32 +1,21 @@
--- name: UpsertUser :one
+-- name: CreateUser :one
 INSERT INTO users (
-  first_name, 
-  last_name,
+  full_name,
   username,
   email,
-  email_verified,
   phone_number,
   profile_image_url,
-  profile_complete
+  is_email_verified,
+  is_profile_complete
 ) VALUES (
-  @first_name,
-  @last_name,
+  @full_name,
   @username,
   @email,
-  @email_verified,
   @phone_number,
   @profile_image_url,
-  @profile_complete
+  @is_email_verified,
+  @is_profile_complete
 )
-ON CONFLICT (email) DO UPDATE SET
-  first_name        = EXCLUDED.first_name,
-  last_name         = EXCLUDED.last_name,
-  username          = EXCLUDED.username,
-  email_verified    = EXCLUDED.email_verified,
-  phone_number      = EXCLUDED.phone_number,
-  profile_image_url = EXCLUDED.profile_image_url,
-  profile_complete  = EXCLUDED.profile_complete,
-  updated_at        = NOW()
 RETURNING *;
 
 -- name: GetUserByID :one
@@ -39,14 +28,32 @@ SELECT * FROM users
 WHERE email = @email
 LIMIT 1;
 
+-- name: CompleteUserProfile :one
+UPDATE users SET
+  full_name           = @full_name,
+  phone_number        = @phone_number,
+  profile_image_url   = @profile_image_url,
+  is_profile_complete = TRUE
+WHERE id = @id
+RETURNING *;
+
 -- name: UpdateUserProfile :one
 UPDATE users SET
-  first_name        = @first_name,
-  last_name         = @last_name,
-  username          = @username,
-  phone_number      = @phone_number,
-  profile_image_url = @profile_image_url,
-  profile_complete  = TRUE,
-  updated_at        = NOW()
+  full_name           = @full_name,
+  username            = @username,
+  phone_number        = @phone_number,
+  profile_image_url   = @profile_image_url
+WHERE id = @id
+RETURNING *;
+
+-- name: MarkEmailVerified :exec
+UPDATE users SET
+  is_email_verified = TRUE
+WHERE id = @id;
+
+-- name: UpdateUserEmail :one
+UPDATE users SET
+  email = @email,
+  is_email_verified = FALSE
 WHERE id = @id
 RETURNING *;

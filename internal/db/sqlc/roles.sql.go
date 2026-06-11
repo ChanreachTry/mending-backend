@@ -11,11 +11,15 @@ import (
 	"github.com/google/uuid"
 )
 
-const assignRoleToUser = `-- name: AssignRoleToUser :one
-INSERT INTO user_roles (user_id, role_id)
-VALUES ($1, $2)
+const assignRoleToUser = `-- name: AssignRoleToUser :exec
+INSERT INTO user_roles (
+  user_id,
+  role_id
+) VALUES (
+  $1,
+  $2
+)
 ON CONFLICT (user_id, role_id) DO NOTHING
-RETURNING user_id, role_id, created_at
 `
 
 type AssignRoleToUserParams struct {
@@ -23,15 +27,13 @@ type AssignRoleToUserParams struct {
 	RoleID uuid.UUID `json:"role_id"`
 }
 
-func (q *Queries) AssignRoleToUser(ctx context.Context, arg AssignRoleToUserParams) (UserRole, error) {
-	row := q.db.QueryRow(ctx, assignRoleToUser, arg.UserID, arg.RoleID)
-	var i UserRole
-	err := row.Scan(&i.UserID, &i.RoleID, &i.CreatedAt)
-	return i, err
+func (q *Queries) AssignRoleToUser(ctx context.Context, arg AssignRoleToUserParams) error {
+	_, err := q.db.Exec(ctx, assignRoleToUser, arg.UserID, arg.RoleID)
+	return err
 }
 
 const getRoleByName = `-- name: GetRoleByName :one
-SELECT id, name, description, created_at FROM roles
+SELECT id, name FROM roles
 WHERE name = $1
 LIMIT 1
 `
@@ -39,38 +41,26 @@ LIMIT 1
 func (q *Queries) GetRoleByName(ctx context.Context, name string) (Role, error) {
 	row := q.db.QueryRow(ctx, getRoleByName, name)
 	var i Role
-	err := row.Scan(
-		&i.ID,
-		&i.Name,
-		&i.Description,
-		&i.CreatedAt,
-	)
+	err := row.Scan(&i.ID, &i.Name)
 	return i, err
 }
 
 const getUserRoles = `-- name: GetUserRoles :many
-SELECT r.id, r.name, r.description
-FROM roles r
+SELECT r.id, r.name FROM roles r
 JOIN user_roles ur ON ur.role_id = r.id
 WHERE ur.user_id = $1
 `
 
-type GetUserRolesRow struct {
-	ID          uuid.UUID `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-}
-
-func (q *Queries) GetUserRoles(ctx context.Context, userID uuid.UUID) ([]GetUserRolesRow, error) {
+func (q *Queries) GetUserRoles(ctx context.Context, userID uuid.UUID) ([]Role, error) {
 	rows, err := q.db.Query(ctx, getUserRoles, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []GetUserRolesRow{}
+	items := []Role{}
 	for rows.Next() {
-		var i GetUserRolesRow
-		if err := rows.Scan(&i.ID, &i.Name, &i.Description); err != nil {
+		var i Role
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

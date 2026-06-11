@@ -53,7 +53,11 @@ func NewGoogle(cfg *config.GoogleOAuthConfig) *googleProvider {
 }
 
 func (p *googleProvider) AuthURL(state string) string {
-	return p.config.AuthCodeURL(state, oauth2.AccessTypeOnline)
+	return p.config.AuthCodeURL(
+		state,
+		oauth2.AccessTypeOnline,
+		oauth2.SetAuthURLParam("prompt", "select_account"),
+	)
 }
 
 func (p *googleProvider) Exchange(ctx context.Context, code string) (*UserInfo, error) {
@@ -67,9 +71,7 @@ func (p *googleProvider) Exchange(ctx context.Context, code string) (*UserInfo, 
 	if err != nil {
 		return nil, fmt.Errorf("fetch google userinfo: %w", err)
 	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
+	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("google userinfo returned status %d", resp.StatusCode)

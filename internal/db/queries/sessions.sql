@@ -11,33 +11,17 @@ INSERT INTO sessions (
 RETURNING *;
 
 -- name: GetSessionByTokenHash :one
-SELECT
-  s.id,
-  s.user_id,
-  s.token_hash,
-  s.expires_at,
-  s.created_at,
-  u.id AS user_id,
-  u.first_name,
-  u.last_name,
-  u.username,
-  u.email,
-  u.profile_image_url,
-  u.profile_complete
+SELECT sqlc.embed(s), sqlc.embed(u)
 FROM sessions s
-JOIN users u ON s.user_id = u.id
+JOIN users u ON u.id = s.user_id
 WHERE s.token_hash = @token_hash
-  AND s.expires_at > NOW()
 LIMIT 1;
 
 -- name: DeleteSession :exec
-DELETE FROM sessions
-WHERE token_hash = @token_hash;
+DELETE FROM sessions WHERE token_hash = @token_hash;
 
 -- name: DeleteAllUserSessions :exec
-DELETE FROM sessions
-WHERE user_id = @user_id;
+DELETE FROM sessions WHERE user_id = @user_id;
 
 -- name: DeleteExpiredSessions :exec
-DELETE FROM sessions
-WHERE expires_at < NOW();
+DELETE FROM sessions WHERE expires_at < NOW();

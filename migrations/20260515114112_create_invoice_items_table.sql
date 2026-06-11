@@ -2,7 +2,7 @@
 CREATE TABLE invoice_items (
   id              UUID              PRIMARY KEY DEFAULT uuidv7(),
   invoice_id      UUID              NOT NULL,
-  description     TEXT              NOT NULL,
+  name            VARCHAR(255)      NOT NULL,
   quantity        INTEGER           NOT NULL DEFAULT 1,
   unit_price      NUMERIC(10, 2)    NOT NULL DEFAULT 0,
   sort_order      INTEGER           NOT NULL DEFAULT 1,

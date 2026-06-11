@@ -3,7 +3,7 @@ CREATE TABLE users (
   id                      UUID            PRIMARY KEY DEFAULT uuidv7(),
   full_name               VARCHAR(100)    NOT NULL,
   username                VARCHAR(50)     NOT NULL UNIQUE,
-  email                   VARCHAR(255)    NOT NULL UNIQUE,
+  email                   VARCHAR(255)    UNIQUE,
   phone_number            VARCHAR(20),
   profile_image_url       TEXT,
   is_email_verified       BOOLEAN         NOT NULL DEFAULT FALSE,

@@ -1,4 +1,4 @@
--- name: UpsertAuthAccount :one
+-- name: CreateAuthAccount :exec
 INSERT INTO auth_accounts (
   user_id,
   provider,
@@ -9,13 +9,32 @@ INSERT INTO auth_accounts (
   @provider,
   @provider_user_id,
   @password_hash
-)
-ON CONFLICT (provider, provider_user_id) DO UPDATE SET
-  updated_at       = NOW()
-RETURNING *;
+);
 
 -- name: GetAuthAccountByProvider :one
-SELECT * FROM auth_accounts
-WHERE provider = @provider
-  AND provider_user_id = @provider_user_id
+SELECT
+  id,
+  user_id,
+  provider,
+  provider_user_id,
+  created_at,
+  updated_at
+FROM auth_accounts
+WHERE provider = @provider AND provider_user_id = @provider_user_id
 LIMIT 1;
+
+-- name: GetLocalAccountByUsername :one
+SELECT aa.* FROM auth_accounts aa
+JOIN users u ON u.id = aa.user_id
+WHERE aa.provider = 'local' AND u.username = @username
+LIMIT 1;
+
+-- name: GetLocalAccountByUserID :one
+SELECT * FROM auth_accounts
+WHERE user_id = @user_id AND provider = 'local'
+LIMIT 1;
+
+-- name: UpdatePasswordHash :exec
+UPDATE auth_accounts
+SET password_hash = @password_hash
+WHERE user_id = @user_id AND provider = 'local';
