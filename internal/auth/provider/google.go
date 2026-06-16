@@ -71,7 +71,7 @@ func (p *googleProvider) Exchange(ctx context.Context, code string) (*UserInfo, 
 	if err != nil {
 		return nil, fmt.Errorf("fetch google userinfo: %w", err)
 	}
-	defer resp.Body.Close()
+	defer resp.Body.Close() //nolint:errcheck
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("google userinfo returned status %d", resp.StatusCode)
