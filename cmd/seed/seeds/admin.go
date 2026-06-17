@@ -5,14 +5,24 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/crypto/bcrypt"
 )
 
 type AdminEntry struct {
-	FullName string `json:"full_name"`
-	Username string `json:"username"`
-	Email    string `json:"email"`
-	Password string `json:"password"`
+	FullName        string `json:"full_name"`
+	Username        string `json:"username"`
+	Email           string `json:"email"`
+	Password        string `json:"password"`
+	PhoneNumber     string `json:"phone_number"`
+	ProfileImageURL string `json:"profile_image_url"`
+}
+
+func nullText(s string) pgtype.Text {
+	if s == "" {
+		return pgtype.Text{Valid: false}
+	}
+	return pgtype.Text{String: s, Valid: true}
 }
 
 func SeedAdmins(ctx context.Context, conn *pgx.Conn, entries []AdminEntry) error {
@@ -54,9 +64,9 @@ func seedAdmin(ctx context.Context, conn *pgx.Conn, entry AdminEntry) error {
 	}
 
 	if _, err = tx.Exec(ctx, `
-		INSERT INTO users (full_name, username, email, is_email_verified, is_profile_complete)
-		VALUES ($1, $2, $3, TRUE, TRUE)
-	`, entry.FullName, entry.Username, entry.Email); err != nil {
+		INSERT INTO users (full_name, username, email, phone_number, profile_image_url, is_email_verified, is_profile_complete)
+		VALUES ($1, $2, $3, $4, $5, TRUE, FALSE)
+	`, entry.FullName, entry.Username, entry.Email, nullText(entry.PhoneNumber), nullText(entry.ProfileImageURL)); err != nil {
 		return fmt.Errorf("insert user: %w", err)
 	}
 
