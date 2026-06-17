@@ -1,29 +1,42 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/ChanreachTry/mending-backend/internal/admin"
 	"github.com/ChanreachTry/mending-backend/internal/auth"
 	"github.com/ChanreachTry/mending-backend/internal/booking"
-	"github.com/ChanreachTry/mending-backend/internal/invoice"
-	"github.com/ChanreachTry/mending-backend/internal/review"
-	"github.com/ChanreachTry/mending-backend/internal/task"
 	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/db"
 	"github.com/ChanreachTry/mending-backend/internal/email"
+	"github.com/ChanreachTry/mending-backend/internal/invoice"
 	"github.com/ChanreachTry/mending-backend/internal/middleware"
 	"github.com/ChanreachTry/mending-backend/internal/notification"
 	"github.com/ChanreachTry/mending-backend/internal/profile"
+	"github.com/ChanreachTry/mending-backend/internal/review"
 	"github.com/ChanreachTry/mending-backend/internal/shop"
 	"github.com/ChanreachTry/mending-backend/internal/storage"
+	"github.com/ChanreachTry/mending-backend/internal/task"
 	"github.com/ChanreachTry/mending-backend/internal/technician"
 	"github.com/ChanreachTry/mending-backend/internal/upload"
 )
+
+type shopStateAdapter struct{ repo shop.Repository }
+
+func (a shopStateAdapter) GetOwnerShopState(ctx context.Context, ownerID uuid.UUID) (auth.OwnerShopState, error) {
+	state, err := a.repo.GetOwnerShopState(ctx, ownerID)
+	if err != nil {
+		return auth.OwnerShopState{}, err
+	}
+	return auth.OwnerShopState{HasShop: state.HasShop, ShopStatus: state.ShopStatus}, nil
+}
 
 type Router struct {
 	engine *gin.Engine
@@ -70,6 +83,7 @@ func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
 	hub := notification.NewHub()
 
 	queries := database.Queries()
+	go r.runSessionCleanup(queries)
 	requireAuth := middleware.RequireAuth(&cfg.Auth)
 	requireCustomerRole := middleware.RequireRole("customer")
 	limiters := auth.RouteLimiters{
@@ -80,15 +94,17 @@ func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
 	}
 	api := r.engine.Group("/api/v1")
 
-	authSvc, err := auth.RegisterRoutes(api.Group("/auth"), database.Pool(), cfg, store, r.logger, requireAuth, requireCustomerRole, limiters)
+	shopRepo := shop.NewRepository(database.Pool())
+
+	authSvc, err := auth.RegisterRoutes(api.Group("/auth"), database.Pool(), cfg, store, r.logger, requireAuth, requireCustomerRole, limiters, shopStateAdapter{shopRepo})
 	if err != nil {
 		return fmt.Errorf("register auth routes: %w", err)
 	}
 
 	shopGrp := api.Group("/shop")
-	shop.RegisterRoutes(shopGrp, database, authSvc, hub, mailer, store, r.logger, requireAuth)
+	shop.RegisterRoutes(shopGrp, database, authSvc, hub, mailer, &cfg.Server, store, r.logger, requireAuth)
 	technician.RegisterRoutes(shopGrp, database, cfg, mailer, r.logger, requireAuth)
-	booking.RegisterRoutes(api, shopGrp, database, hub, r.logger, requireAuth)
+	booking.RegisterRoutes(api, shopGrp, database, hub, mailer, r.logger, requireAuth)
 	task.RegisterRoutes(api, database, hub, r.logger, requireAuth)
 	invoice.RegisterRoutes(api, database, r.logger, requireAuth)
 	review.RegisterRoutes(api, database, store, r.logger, requireAuth)
@@ -104,4 +120,16 @@ func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
 
 func (r *Router) Engine() *gin.Engine {
 	return r.engine
+}
+
+func (r *Router) runSessionCleanup(queries interface {
+	DeleteExpiredSessions(ctx context.Context) error
+}) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+		if err := queries.DeleteExpiredSessions(context.Background()); err != nil {
+			r.logger.Warn("session cleanup failed", zap.Error(err))
+		}
+	}
 }
