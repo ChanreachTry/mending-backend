@@ -189,9 +189,9 @@ func (s *service) CompleteProfile(ctx context.Context, input CompleteProfileInpu
 	if err != nil {
 		return nil, err
 	}
-	normalizedPhone, err := validation.NormalizeCambodiaPhone(input.PhoneNumber)
+	normalizedPhone, err := validation.ValidatePhoneNumber(input.PhoneNumber)
 	if err != nil {
-		return nil, &validation.ValidationError{Message: err.Error()}
+		return nil, err
 	}
 	addressLabel, err := validation.ValidateAddressLabel(input.AddressLabel)
 	if err != nil {
