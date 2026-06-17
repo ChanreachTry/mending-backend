@@ -206,22 +206,6 @@ func (h *Handler) loginWithRole(c *gin.Context, roleName string) {
 func (h *Handler) customerOnboarding(c *gin.Context) {
 	claims := mustClaims(c)
 
-	if claims.IsProfileComplete {
-		c.JSON(http.StatusConflict, gin.H{"error": ErrProfileAlreadyComplete.Error()})
-		return
-	}
-
-	complete, err := h.svc.IsProfileComplete(c.Request.Context(), claims.UserID)
-	if err != nil {
-		h.logger.Error("check profile complete failed", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to complete profile"})
-		return
-	}
-	if complete {
-		c.JSON(http.StatusConflict, gin.H{"error": ErrProfileAlreadyComplete.Error()})
-		return
-	}
-
 	if err := c.Request.ParseMultipartForm(10 << 20); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -265,6 +249,12 @@ func (h *Handler) customerOnboarding(c *gin.Context) {
 
 	result, err := h.svc.CompleteProfile(c.Request.Context(), input)
 	if err != nil {
+		if profileImageURL != "" {
+			if delErr := h.store.DeleteByURL(c.Request.Context(), profileImageURL); delErr != nil {
+				h.logger.Warn("failed to delete orphaned profile image", zap.String("url", profileImageURL), zap.Error(delErr))
+			}
+		}
+
 		var ve *validation.ValidationError
 		switch {
 		case errors.Is(err, ErrProfileAlreadyComplete):

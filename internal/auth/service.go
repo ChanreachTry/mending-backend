@@ -24,7 +24,6 @@ type Service interface {
 	LoginWithPassword(ctx context.Context, username, password, role string) (*CallbackResult, error)
 
 	GetUser(ctx context.Context, userID uuid.UUID) (*User, error)
-	IsProfileComplete(ctx context.Context, userID uuid.UUID) (bool, error)
 	CompleteProfile(ctx context.Context, input CompleteProfileInput) (*CompleteProfileResult, error)
 
 	IssueTokensForUser(ctx context.Context, userID uuid.UUID, role string) (*CallbackResult, error)
@@ -174,14 +173,6 @@ func (s *service) GetUser(ctx context.Context, userID uuid.UUID) (*User, error) 
 		return nil, fmt.Errorf("get user: %w", err)
 	}
 	return user, nil
-}
-
-func (s *service) IsProfileComplete(ctx context.Context, userID uuid.UUID) (bool, error) {
-	user, err := s.repo.GetUserByID(ctx, userID)
-	if err != nil {
-		return false, fmt.Errorf("get user: %w", err)
-	}
-	return user.IsProfileComplete, nil
 }
 
 func (s *service) CompleteProfile(ctx context.Context, input CompleteProfileInput) (*CompleteProfileResult, error) {
