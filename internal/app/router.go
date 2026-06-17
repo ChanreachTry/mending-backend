@@ -87,10 +87,11 @@ func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
 	requireAuth := middleware.RequireAuth(&cfg.Auth)
 	requireCustomerRole := middleware.RequireRole("customer")
 	limiters := auth.RouteLimiters{
-		AdminLogin:  middleware.RateLimit(5),
-		OAuthRedeem: middleware.RateLimit(10),
-		OAuthInit:   middleware.RateLimit(20),
-		Refresh:     middleware.RateLimit(30),
+		AdminLogin:      middleware.RateLimit(5),
+		OAuthRedeem:     middleware.RateLimit(10),
+		OAuthInit:       middleware.RateLimit(20),
+		Refresh:         middleware.RateLimit(30),
+		TechnicianLogin: middleware.RateLimit(10),
 	}
 	api := r.engine.Group("/api/v1")
 
