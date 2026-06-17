@@ -1,20 +1,19 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
-	"strconv"
 	"sync"
 	"time"
 
-	"github.com/gabriel-vasile/mimetype"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 
 	"github.com/ChanreachTry/mending-backend/internal/config"
@@ -22,24 +21,33 @@ import (
 	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
 
-var allowedProfileImageTypes = map[string]bool{
-	"image/jpeg": true,
-	"image/png":  true,
-	"image/webp": true,
-}
-
 const (
-	oauthStateCookie = "oauth_state"
-	oauthRoleCookie  = "oauth_role"
-	oauthCookiePath  = "/api/v1/auth"
-	oauthCookieTTL   = 600
-	pendingCodeTTL   = 30 * time.Second
+	oauthStateCookie   = "oauth_state"
+	oauthRoleCookie    = "oauth_role"
+	oauthCookiePath    = "/api/v1/auth"
+	oauthCookieTTL     = 600
+	pendingCodeTTL     = 1 * time.Minute
+	accessTokenCookie  = "access_token"
+	refreshTokenCookie = "refresh_token"
+	tokenCookiePath    = "/"
 )
 
+type OwnerShopState struct {
+	HasShop    bool
+	ShopStatus string
+}
+
+type ShopStateGetter interface {
+	GetOwnerShopState(ctx context.Context, ownerID uuid.UUID) (OwnerShopState, error)
+}
+
 type pendingAuth struct {
-	accessToken  string
-	refreshToken string
-	expiresAt    time.Time
+	accessToken       string
+	refreshToken      string
+	isProfileComplete bool
+	hasShop           bool
+	role              string
+	expiresAt         time.Time
 }
 
 type Handler struct {
@@ -48,28 +56,30 @@ type Handler struct {
 	store        storage.Storage
 	logger       *zap.Logger
 	pendingCodes sync.Map
+	shopState    ShopStateGetter
 }
 
-func NewHandler(svc Service, cfg *config.Config, store storage.Storage, logger *zap.Logger) *Handler {
+func NewHandler(svc Service, cfg *config.Config, store storage.Storage, logger *zap.Logger, shopState ShopStateGetter) *Handler {
 	h := &Handler{
-		svc:    svc,
-		cfg:    cfg,
-		store:  store,
-		logger: logger,
+		svc:       svc,
+		cfg:       cfg,
+		store:     store,
+		logger:    logger,
+		shopState: shopState,
 	}
 	go h.cleanupPendingCodes()
 	return h
 }
 
 func (h *Handler) loginAsCustomer(c *gin.Context) {
-	h.startOAuth(c, "customer")
+	h.startGoogleOAuth(c, "customer")
 }
 
 func (h *Handler) loginAsShopOwner(c *gin.Context) {
-	h.startOAuth(c, "shop_owner")
+	h.startGoogleOAuth(c, "shop_owner")
 }
 
-func (h *Handler) startOAuth(c *gin.Context, role string) {
+func (h *Handler) startGoogleOAuth(c *gin.Context, role string) {
 	state, err := generateState()
 	if err != nil {
 		h.logger.Error("generate oauth state failed", zap.Error(err))
@@ -77,10 +87,10 @@ func (h *Handler) startOAuth(c *gin.Context, role string) {
 		return
 	}
 
-	authURL, err := h.svc.BuildGoogleAuthURL(state)
+	authURL, err := h.svc.GoogleAuthURL(state)
 	if err != nil {
-		h.logger.Error("build google auth url failed", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build auth URL"})
+		h.logger.Error("get google auth url failed", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get google auth url"})
 		return
 	}
 
@@ -112,17 +122,17 @@ func (h *Handler) oauthCallback(c *gin.Context) {
 		return
 	}
 
-	result, err := h.svc.AuthenticateWithGoogle(c.Request.Context(), googleCode, role)
+	result, err := h.svc.LoginWithGoogle(c.Request.Context(), googleCode, role)
 	if err != nil {
 		if errors.Is(err, ErrEmailConflict) {
-			h.redirectError(c, "this email is already linked to another account; try signing in with your username and password instead, or use a different Google account")
+			h.redirectError(c, "google sign-in is not available for this email. try a different Google account", role)
 			return
 		}
-		h.redirectError(c, "authentication failed")
+		h.redirectError(c, "login failed", role)
 		return
 	}
 
-	authCode := h.storePendingCode(result.AccessToken, result.RefreshToken)
+	authCode := h.storePendingCode(result)
 	dest := fmt.Sprintf("%s/auth/callback?code=%s", h.cfg.Server.FrontendURL, authCode)
 	c.Redirect(http.StatusTemporaryRedirect, dest)
 }
@@ -148,25 +158,23 @@ func (h *Handler) redeemCode(c *gin.Context) {
 		return
 	}
 
+	h.setTokenCookies(c, p.accessToken, p.refreshToken)
 	c.JSON(http.StatusOK, gin.H{
-		"access_token":  p.accessToken,
-		"refresh_token": p.refreshToken,
+		"is_profile_complete": p.isProfileComplete,
+		"has_shop":            p.hasShop,
+		"role":                p.role,
 	})
 }
 
 func (h *Handler) adminLogin(c *gin.Context) {
-	h.loginWithRole(c, "admin", func(roles []string) bool {
-		return len(roles) == 1 && roles[0] == "admin"
-	})
+	h.loginWithRole(c, "admin")
 }
 
 func (h *Handler) technicianLogin(c *gin.Context) {
-	h.loginWithRole(c, "technician", func(roles []string) bool {
-		return slices.Contains(roles, "technician")
-	})
+	h.loginWithRole(c, "technician")
 }
 
-func (h *Handler) loginWithRole(c *gin.Context, roleName string, check func([]string) bool) {
+func (h *Handler) loginWithRole(c *gin.Context, roleName string) {
 	var body struct {
 		Username string `json:"username" binding:"required"`
 		Password string `json:"password" binding:"required"`
@@ -176,7 +184,7 @@ func (h *Handler) loginWithRole(c *gin.Context, roleName string, check func([]st
 		return
 	}
 
-	result, err := h.svc.LoginWithPassword(c.Request.Context(), body.Username, body.Password)
+	result, err := h.svc.LoginWithPassword(c.Request.Context(), body.Username, body.Password, roleName)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidCredentials):
@@ -188,15 +196,10 @@ func (h *Handler) loginWithRole(c *gin.Context, roleName string, check func([]st
 		return
 	}
 
-	if !check(result.Roles) {
-		c.JSON(http.StatusForbidden, gin.H{"error": "access denied"})
-		return
-	}
-
+	h.setTokenCookies(c, result.AccessToken, result.RefreshToken)
 	c.JSON(http.StatusOK, gin.H{
-		"access_token":  result.AccessToken,
-		"refresh_token": result.RefreshToken,
-		"user":          userResponse(result.User),
+		"user": userResponse(result.User),
+		"role": result.Role,
 	})
 }
 
@@ -224,56 +227,14 @@ func (h *Handler) customerOnboarding(c *gin.Context) {
 		return
 	}
 
-	phoneNumber := c.PostForm("phone_number")
-	addressLabel := c.PostForm("address_label")
-	addressLine := c.PostForm("address_line")
-	addressLatitude := c.PostForm("address_latitude")
-	addressLongitude := c.PostForm("address_longitude")
-
-	if phoneNumber == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "phone_number is required"})
-		return
-	}
-	if addressLabel == "" || addressLine == "" || addressLatitude == "" || addressLongitude == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "address (address_label, address_line, address_latitude, address_longitude) is required"})
-		return
-	}
-
-	normalizedPhone, err := validation.NormalizeCambodiaPhone(phoneNumber)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	phoneNumber = normalizedPhone
-
-	lat, err := strconv.ParseFloat(addressLatitude, 64)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "address_latitude must be a valid number"})
-		return
-	}
-	lng, err := strconv.ParseFloat(addressLongitude, 64)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "address_longitude must be a valid number"})
-		return
-	}
-	if err := validation.ValidateCambodiaCoordinates(lat, lng); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
 	var profileImageURL string
 	file, header, err := c.Request.FormFile("profile_image")
 	if err == nil {
 		defer file.Close() //nolint:errcheck
 
-		if header.Size > 5<<20 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "profile image too large, max 5MB"})
-			return
-		}
-
-		mime, err := mimetype.DetectReader(file)
-		if err != nil || !allowedProfileImageTypes[mime.String()] {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "only jpeg, png, and webp images are allowed"})
+		mimeType, err := validation.ValidateImage(file, header.Size)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 
@@ -282,7 +243,7 @@ func (h *Handler) customerOnboarding(c *gin.Context) {
 			return
 		}
 
-		profileImageURL, err = h.store.Upload(c.Request.Context(), "profiles", header.Filename, file, header.Size, mime.String())
+		profileImageURL, err = h.store.Upload(c.Request.Context(), "profiles", header.Filename, file, header.Size, mimeType)
 		if err != nil {
 			h.logger.Error("failed to upload profile image", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to upload profile image"})
@@ -291,23 +252,25 @@ func (h *Handler) customerOnboarding(c *gin.Context) {
 	}
 
 	input := CompleteProfileInput{
-		UserID:          claims.UserID,
-		FullName:        c.PostForm("full_name"),
-		PhoneNumber:     phoneNumber,
-		ProfileImageURL: profileImageURL,
-		Address: AddressInput{
-			Label:       addressLabel,
-			AddressLine: addressLine,
-			Latitude:    lat,
-			Longitude:   lng,
-		},
+		UserID:           claims.UserID,
+		FullName:         c.PostForm("full_name"),
+		PhoneNumber:      c.PostForm("phone_number"),
+		ProfileImageURL:  profileImageURL,
+		ActiveRole:       claims.Role,
+		AddressLabel:     c.PostForm("address_label"),
+		AddressLine:      c.PostForm("address_line"),
+		AddressLatitude:  c.PostForm("address_latitude"),
+		AddressLongitude: c.PostForm("address_longitude"),
 	}
 
 	result, err := h.svc.CompleteProfile(c.Request.Context(), input)
 	if err != nil {
+		var ve *validation.ValidationError
 		switch {
 		case errors.Is(err, ErrProfileAlreadyComplete):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		case errors.As(err, &ve):
+			c.JSON(http.StatusBadRequest, gin.H{"error": ve.Message})
 		default:
 			h.logger.Error("complete profile failed", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to complete profile"})
@@ -315,22 +278,20 @@ func (h *Handler) customerOnboarding(c *gin.Context) {
 		return
 	}
 
+	h.updateAccessCookie(c, result.AccessToken)
 	c.JSON(http.StatusOK, gin.H{
-		"access_token": result.AccessToken,
-		"user":         userResponse(result.User),
+		"user": userResponse(result.User),
 	})
 }
 
 func (h *Handler) refresh(c *gin.Context) {
-	var body struct {
-		RefreshToken string `json:"refresh_token" binding:"required"`
-	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	refreshToken, err := c.Cookie(refreshTokenCookie)
+	if err != nil || refreshToken == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "missing refresh token"})
 		return
 	}
 
-	result, err := h.svc.RefreshAccessToken(c.Request.Context(), body.RefreshToken)
+	result, err := h.svc.RefreshAccessToken(c.Request.Context(), refreshToken)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrSessionNotFound):
@@ -344,28 +305,34 @@ func (h *Handler) refresh(c *gin.Context) {
 		return
 	}
 
-	resp := gin.H{"access_token": result.AccessToken}
+	h.updateAccessCookie(c, result.AccessToken)
 	if result.RefreshToken != "" {
-		resp["refresh_token"] = result.RefreshToken
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     refreshTokenCookie,
+			Value:    result.RefreshToken,
+			MaxAge:   int(h.cfg.Auth.RefreshTokenTTL.Seconds()),
+			Path:     tokenCookiePath,
+			Secure:   h.isSecure(),
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
 	}
-	c.JSON(http.StatusOK, resp)
+	c.Status(http.StatusNoContent)
 }
 
 func (h *Handler) logout(c *gin.Context) {
-	var body struct {
-		RefreshToken string `json:"refresh_token" binding:"required"`
-	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	refreshToken, err := c.Cookie(refreshTokenCookie)
+	if err != nil || refreshToken == "" {
+		h.clearTokenCookies(c)
+		c.Status(http.StatusNoContent)
 		return
 	}
 
-	if err := h.svc.Logout(c.Request.Context(), body.RefreshToken); err != nil {
+	if err := h.svc.Logout(c.Request.Context(), refreshToken); err != nil {
 		h.logger.Error("logout failed", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "logout failed"})
-		return
 	}
 
+	h.clearTokenCookies(c)
 	c.Status(http.StatusNoContent)
 }
 
@@ -383,20 +350,42 @@ func (h *Handler) logoutAll(c *gin.Context) {
 
 func (h *Handler) me(c *gin.Context) {
 	claims := mustClaims(c)
-	c.JSON(http.StatusOK, gin.H{
-		"user_id":             claims.UserID,
-		"email":               claims.Email,
-		"roles":               claims.Roles,
-		"is_profile_complete": claims.IsProfileComplete,
-	})
+
+	user, err := h.svc.GetUser(c.Request.Context(), claims.UserID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "user not found"})
+			return
+		}
+		h.logger.Error("get user failed", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch user"})
+		return
+	}
+
+	resp := userResponse(user)
+	resp["role"] = claims.Role
+	if claims.Role == "shop_owner" && h.shopState != nil {
+		state, shopErr := h.shopState.GetOwnerShopState(c.Request.Context(), claims.UserID)
+		if shopErr != nil {
+			h.logger.Error("get owner shop state failed", zap.Error(shopErr))
+		} else if state.HasShop {
+			resp["shop_status"] = state.ShopStatus
+		} else {
+			resp["shop_status"] = nil
+		}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
-func (h *Handler) storePendingCode(access, refresh string) string {
+func (h *Handler) storePendingCode(result *CallbackResult) string {
 	code := uuid.NewString()
 	h.pendingCodes.Store(code, pendingAuth{
-		accessToken:  access,
-		refreshToken: refresh,
-		expiresAt:    time.Now().Add(pendingCodeTTL),
+		accessToken:       result.AccessToken,
+		refreshToken:      result.RefreshToken,
+		isProfileComplete: result.User.IsProfileComplete,
+		hasShop:           result.HasShop,
+		role:              result.Role,
+		expiresAt:         time.Now().Add(pendingCodeTTL),
 	})
 	return code
 }
@@ -418,6 +407,53 @@ func (h *Handler) cleanupPendingCodes() {
 
 func (h *Handler) isSecure() bool {
 	return h.cfg.Server.Env == "production"
+}
+
+func (h *Handler) setTokenCookies(c *gin.Context, accessToken, refreshToken string) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     accessTokenCookie,
+		Value:    accessToken,
+		MaxAge:   int(h.cfg.Auth.AccessTokenTTL.Seconds()),
+		Path:     tokenCookiePath,
+		Secure:   h.isSecure(),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     refreshTokenCookie,
+		Value:    refreshToken,
+		MaxAge:   int(h.cfg.Auth.RefreshTokenTTL.Seconds()),
+		Path:     tokenCookiePath,
+		Secure:   h.isSecure(),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (h *Handler) updateAccessCookie(c *gin.Context, accessToken string) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     accessTokenCookie,
+		Value:    accessToken,
+		MaxAge:   int(h.cfg.Auth.AccessTokenTTL.Seconds()),
+		Path:     tokenCookiePath,
+		Secure:   h.isSecure(),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (h *Handler) clearTokenCookies(c *gin.Context) {
+	for _, name := range []string{accessTokenCookie, refreshTokenCookie} {
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			MaxAge:   -1,
+			Path:     tokenCookiePath,
+			Secure:   h.isSecure(),
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
 }
 
 func (h *Handler) setOAuthCookies(c *gin.Context, name, value string) {
@@ -444,11 +480,11 @@ func (h *Handler) clearOAuthCookies(c *gin.Context, name string) {
 	})
 }
 
-func (h *Handler) redirectError(c *gin.Context, message string) {
-	dest := fmt.Sprintf("%s/auth/error?message=%s",
-		h.cfg.Server.FrontendURL,
-		url.QueryEscape(message),
-	)
+func (h *Handler) redirectError(c *gin.Context, message string, role ...string) {
+	dest := fmt.Sprintf("%s/auth?error=%s", h.cfg.Server.FrontendURL, url.QueryEscape(message))
+	if len(role) > 0 && role[0] != "" {
+		dest += "&role=" + url.QueryEscape(role[0])
+	}
 	c.Redirect(http.StatusTemporaryRedirect, dest)
 }
 

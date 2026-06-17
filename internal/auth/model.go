@@ -6,6 +6,38 @@ import (
 	"github.com/google/uuid"
 )
 
+type CreateUserWithAccountParams struct {
+	FullName          string
+	Username          string
+	Email             string
+	PhoneNumber       string
+	ProfileImageURL   string
+	IsEmailVerified   bool
+	IsProfileComplete bool
+	Provider          string
+	ProviderUserID    string
+	RoleName          string
+}
+
+type CompleteCustomerProfileParams struct {
+	UserID          uuid.UUID
+	FullName        string
+	PhoneNumber     string
+	ProfileImageURL string
+	Address         AddressInput
+}
+
+type GetAuthAccountByProviderParams struct {
+	Provider       string
+	ProviderUserID string
+}
+
+type CreateSessionParams struct {
+	UserID    uuid.UUID
+	TokenHash string
+	ExpiresAt time.Time
+}
+
 type User struct {
 	ID                uuid.UUID
 	FullName          string
@@ -54,8 +86,9 @@ type Role struct {
 type CallbackResult struct {
 	AccessToken  string
 	RefreshToken string
-	Roles        []string
+	Role         string
 	User         *User
+	HasShop      bool
 }
 
 type AddressInput struct {
@@ -66,11 +99,15 @@ type AddressInput struct {
 }
 
 type CompleteProfileInput struct {
-	UserID          uuid.UUID
-	FullName        string
-	PhoneNumber     string
-	ProfileImageURL string
-	Address         AddressInput
+	UserID           uuid.UUID
+	FullName         string
+	PhoneNumber      string
+	ProfileImageURL  string
+	AddressLabel     string
+	AddressLine      string
+	AddressLatitude  string
+	AddressLongitude string
+	ActiveRole       string
 }
 
 type CompleteProfileResult struct {

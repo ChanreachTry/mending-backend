@@ -12,16 +12,14 @@ import (
 )
 
 type Repository interface {
-	CreateUser(ctx context.Context, arg sqlc.CreateUserParams) (*User, error)
+	CreateUserWithAuthAccount(ctx context.Context, params CreateUserWithAccountParams) (*User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
-	CompleteCustomerProfile(ctx context.Context, profile sqlc.CompleteUserProfileParams, address sqlc.CreateCustomerAddressParams) (*User, error)
-
-	CreateAuthAccount(ctx context.Context, arg sqlc.CreateAuthAccountParams) error
-	GetAuthAccountByProvider(ctx context.Context, arg sqlc.GetAuthAccountByProviderParams) (*AuthAccount, error)
+	CompleteCustomerProfile(ctx context.Context, params CompleteCustomerProfileParams) (*User, error)
+	GetAuthAccountByProvider(ctx context.Context, params GetAuthAccountByProviderParams) (*AuthAccount, error)
 	GetLocalAccountByUsername(ctx context.Context, username string) (*AuthAccount, error)
 
-	CreateSession(ctx context.Context, arg sqlc.CreateSessionParams) (*Session, error)
+	CreateSession(ctx context.Context, params CreateSessionParams) (*Session, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (*SessionWithUser, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	DeleteAllUserSessions(ctx context.Context, userID uuid.UUID) error
@@ -29,6 +27,9 @@ type Repository interface {
 	GetRoleByName(ctx context.Context, name string) (*Role, error)
 	AssignRoleToUser(ctx context.Context, userID, roleID uuid.UUID) error
 	GetUserRoles(ctx context.Context, userID uuid.UUID) ([]Role, error)
+
+	IsTechnicianActive(ctx context.Context, userID uuid.UUID) (bool, error)
+	HasShop(ctx context.Context, userID uuid.UUID) (bool, error)
 }
 
 type repository struct {
@@ -40,11 +41,52 @@ func NewRepository(pool *pgxpool.Pool) Repository {
 	return &repository{pool: pool, queries: sqlc.New(pool)}
 }
 
-func (r *repository) CreateUser(ctx context.Context, arg sqlc.CreateUserParams) (*User, error) {
-	user, err := r.queries.CreateUser(ctx, arg)
+func (r *repository) CreateUserWithAuthAccount(ctx context.Context, p CreateUserWithAccountParams) (*User, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	q := sqlc.New(tx)
+
+	user, err := q.CreateUser(ctx, sqlc.CreateUserParams{
+		FullName:          p.FullName,
+		Username:          p.Username,
+		Email:             toNullText(p.Email),
+		PhoneNumber:       toNullText(p.PhoneNumber),
+		ProfileImageUrl:   toNullText(p.ProfileImageURL),
+		IsEmailVerified:   p.IsEmailVerified,
+		IsProfileComplete: p.IsProfileComplete,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("create user: %w", err)
 	}
+
+	if err := q.CreateAuthAccount(ctx, sqlc.CreateAuthAccountParams{
+		UserID:         user.ID,
+		Provider:       sqlc.AuthProvider(p.Provider),
+		ProviderUserID: p.ProviderUserID,
+	}); err != nil {
+		return nil, fmt.Errorf("create auth account: %w", err)
+	}
+
+	role, err := q.GetRoleByName(ctx, p.RoleName)
+	if err != nil {
+		return nil, fmt.Errorf("get role %q: %w", p.RoleName, err)
+	}
+
+	if err := q.AssignRoleToUser(ctx, sqlc.AssignRoleToUserParams{
+		UserID: user.ID,
+		RoleID: role.ID,
+	}); err != nil {
+		return nil, fmt.Errorf("assign role: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit tx: %w", err)
+	}
+
 	return userFromDB(user), nil
 }
 
@@ -64,7 +106,7 @@ func (r *repository) GetUserByEmail(ctx context.Context, email string) (*User, e
 	return userFromDB(user), nil
 }
 
-func (r *repository) CompleteCustomerProfile(ctx context.Context, profile sqlc.CompleteUserProfileParams, address sqlc.CreateCustomerAddressParams) (*User, error) {
+func (r *repository) CompleteCustomerProfile(ctx context.Context, p CompleteCustomerProfileParams) (*User, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
@@ -73,12 +115,24 @@ func (r *repository) CompleteCustomerProfile(ctx context.Context, profile sqlc.C
 
 	q := sqlc.New(tx)
 
-	user, err := q.CompleteUserProfile(ctx, profile)
+	user, err := q.CompleteUserProfile(ctx, sqlc.CompleteUserProfileParams{
+		ID:              p.UserID,
+		FullName:        p.FullName,
+		PhoneNumber:     toNullText(p.PhoneNumber),
+		ProfileImageUrl: toNullText(p.ProfileImageURL),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("complete user profile: %w", err)
 	}
 
-	if _, err := q.CreateCustomerAddress(ctx, address); err != nil {
+	if _, err := q.CreateCustomerAddress(ctx, sqlc.CreateCustomerAddressParams{
+		UserID:      p.UserID,
+		Label:       p.Address.Label,
+		AddressLine: p.Address.AddressLine,
+		Longitude:   p.Address.Longitude,
+		Latitude:    p.Address.Latitude,
+		IsDefault:   true,
+	}); err != nil {
 		return nil, fmt.Errorf("create customer address: %w", err)
 	}
 
@@ -89,13 +143,6 @@ func (r *repository) CompleteCustomerProfile(ctx context.Context, profile sqlc.C
 	return userFromDB(user), nil
 }
 
-func (r *repository) CreateAuthAccount(ctx context.Context, arg sqlc.CreateAuthAccountParams) error {
-	if err := r.queries.CreateAuthAccount(ctx, arg); err != nil {
-		return fmt.Errorf("create auth account: %w", err)
-	}
-	return nil
-}
-
 func (r *repository) GetLocalAccountByUsername(ctx context.Context, username string) (*AuthAccount, error) {
 	row, err := r.queries.GetLocalAccountByUsername(ctx, username)
 	if err != nil {
@@ -104,8 +151,11 @@ func (r *repository) GetLocalAccountByUsername(ctx context.Context, username str
 	return authAccountFromDB(row), nil
 }
 
-func (r *repository) GetAuthAccountByProvider(ctx context.Context, arg sqlc.GetAuthAccountByProviderParams) (*AuthAccount, error) {
-	row, err := r.queries.GetAuthAccountByProvider(ctx, arg)
+func (r *repository) GetAuthAccountByProvider(ctx context.Context, p GetAuthAccountByProviderParams) (*AuthAccount, error) {
+	row, err := r.queries.GetAuthAccountByProvider(ctx, sqlc.GetAuthAccountByProviderParams{
+		Provider:       sqlc.AuthProvider(p.Provider),
+		ProviderUserID: p.ProviderUserID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("get auth account by provider: %w", err)
 	}
@@ -119,8 +169,12 @@ func (r *repository) GetAuthAccountByProvider(ctx context.Context, arg sqlc.GetA
 	}, nil
 }
 
-func (r *repository) CreateSession(ctx context.Context, arg sqlc.CreateSessionParams) (*Session, error) {
-	session, err := r.queries.CreateSession(ctx, arg)
+func (r *repository) CreateSession(ctx context.Context, p CreateSessionParams) (*Session, error) {
+	session, err := r.queries.CreateSession(ctx, sqlc.CreateSessionParams{
+		UserID:    p.UserID,
+		TokenHash: p.TokenHash,
+		ExpiresAt: p.ExpiresAt,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
 	}
@@ -180,6 +234,22 @@ func (r *repository) GetUserRoles(ctx context.Context, userID uuid.UUID) ([]Role
 		roles[i] = Role{ID: row.ID, Name: row.Name}
 	}
 	return roles, nil
+}
+
+func (r *repository) IsTechnicianActive(ctx context.Context, userID uuid.UUID) (bool, error) {
+	active, err := r.queries.IsTechnicianActiveByUserID(ctx, userID)
+	if err != nil {
+		return false, fmt.Errorf("check technician active: %w", err)
+	}
+	return active, nil
+}
+
+func (r *repository) HasShop(ctx context.Context, userID uuid.UUID) (bool, error) {
+	exists, err := r.queries.HasShopByOwnerID(ctx, userID)
+	if err != nil {
+		return false, fmt.Errorf("check has shop: %w", err)
+	}
+	return exists, nil
 }
 
 func authAccountFromDB(a sqlc.AuthAccount) *AuthAccount {

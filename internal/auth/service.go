@@ -11,22 +11,25 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/ChanreachTry/mending-backend/internal/auth/provider"
 	"github.com/ChanreachTry/mending-backend/internal/config"
-	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
+	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
 
 type Service interface {
-	BuildGoogleAuthURL(state string) (string, error)
-	AuthenticateWithGoogle(ctx context.Context, code, role string) (*CallbackResult, error)
-	LoginWithPassword(ctx context.Context, username, password string) (*CallbackResult, error)
+	GoogleAuthURL(state string) (string, error)
+	LoginWithGoogle(ctx context.Context, code, role string) (*CallbackResult, error)
+	LoginWithPassword(ctx context.Context, username, password, role string) (*CallbackResult, error)
+
+	GetUser(ctx context.Context, userID uuid.UUID) (*User, error)
 	IsProfileComplete(ctx context.Context, userID uuid.UUID) (bool, error)
 	CompleteProfile(ctx context.Context, input CompleteProfileInput) (*CompleteProfileResult, error)
-	IssueTokensForUser(ctx context.Context, userID uuid.UUID) (*CallbackResult, error)
+
+	IssueTokensForUser(ctx context.Context, userID uuid.UUID, role string) (*CallbackResult, error)
 	RefreshAccessToken(ctx context.Context, rawRefreshToken string) (*TokenRefreshResult, error)
+
 	Logout(ctx context.Context, rawRefreshToken string) error
 	LogoutAll(ctx context.Context, userID uuid.UUID) error
 }
@@ -41,7 +44,7 @@ func NewService(repo Repository, registry *provider.Registry, cfg *config.AuthCo
 	return &service{repo: repo, registry: registry, cfg: cfg}
 }
 
-func (s *service) BuildGoogleAuthURL(state string) (string, error) {
+func (s *service) GoogleAuthURL(state string) (string, error) {
 	p, err := s.registry.Get("google")
 	if err != nil {
 		return "", fmt.Errorf("get google provider: %w", err)
@@ -49,7 +52,7 @@ func (s *service) BuildGoogleAuthURL(state string) (string, error) {
 	return p.AuthURL(state), nil
 }
 
-func (s *service) AuthenticateWithGoogle(ctx context.Context, code, role string) (*CallbackResult, error) {
+func (s *service) LoginWithGoogle(ctx context.Context, code, role string) (*CallbackResult, error) {
 	if role != "customer" && role != "shop_owner" {
 		return nil, ErrInvalidRole
 	}
@@ -64,8 +67,8 @@ func (s *service) AuthenticateWithGoogle(ctx context.Context, code, role string)
 		return nil, fmt.Errorf("exchange google code: %w", err)
 	}
 
-	existing, err := s.repo.GetAuthAccountByProvider(ctx, sqlc.GetAuthAccountByProviderParams{
-		Provider:       sqlc.AuthProviderGoogle,
+	existing, err := s.repo.GetAuthAccountByProvider(ctx, GetAuthAccountByProviderParams{
+		Provider:       "google",
 		ProviderUserID: info.ProviderUserID,
 	})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -82,12 +85,7 @@ func (s *service) AuthenticateWithGoogle(ctx context.Context, code, role string)
 			return nil, fmt.Errorf("ensure role: %w", err)
 		}
 
-		roles, err := s.repo.GetUserRoles(ctx, user.ID)
-		if err != nil {
-			return nil, fmt.Errorf("get user roles: %w", err)
-		}
-
-		return s.issueTokens(ctx, user, roles)
+		return s.issueTokens(ctx, user, role)
 	}
 
 	_, err = s.repo.GetUserByEmail(ctx, info.Email)
@@ -103,40 +101,24 @@ func (s *service) AuthenticateWithGoogle(ctx context.Context, code, role string)
 		fullName = info.Email
 	}
 
-	user, err := s.createUserWithRetry(ctx, sqlc.CreateUserParams{
+	user, err := s.createUserWithRetry(ctx, CreateUserWithAccountParams{
 		FullName:        fullName,
 		Username:        deriveUsername(info.Email),
-		Email:           pgtype.Text{String: info.Email, Valid: true},
-		PhoneNumber:     pgtype.Text{Valid: false},
-		ProfileImageUrl: toNullText(info.Picture),
+		Email:           info.Email,
+		ProfileImageURL: info.Picture,
 		IsEmailVerified: info.EmailVerified,
+		Provider:        "google",
+		ProviderUserID:  info.ProviderUserID,
+		RoleName:        role,
 	}, 3)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := s.repo.CreateAuthAccount(ctx, sqlc.CreateAuthAccountParams{
-		UserID:         user.ID,
-		Provider:       sqlc.AuthProviderGoogle,
-		ProviderUserID: info.ProviderUserID,
-		PasswordHash:   pgtype.Text{Valid: false},
-	}); err != nil {
-		return nil, fmt.Errorf("create auth account: %w", err)
-	}
-
-	if err := s.ensureRole(ctx, user.ID, role); err != nil {
-		return nil, fmt.Errorf("ensure role: %w", err)
-	}
-
-	roles, err := s.repo.GetUserRoles(ctx, user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("get user roles: %w", err)
-	}
-
-	return s.issueTokens(ctx, user, roles)
+	return s.issueTokens(ctx, user, role)
 }
 
-func (s *service) LoginWithPassword(ctx context.Context, username, password string) (*CallbackResult, error) {
+func (s *service) LoginWithPassword(ctx context.Context, username, password, role string) (*CallbackResult, error) {
 	account, err := s.repo.GetLocalAccountByUsername(ctx, username)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -159,7 +141,39 @@ func (s *service) LoginWithPassword(ctx context.Context, username, password stri
 		return nil, fmt.Errorf("get user roles: %w", err)
 	}
 
-	return s.issueTokens(ctx, user, roles)
+	hasRole := false
+	for _, r := range roles {
+		if r.Name == role {
+			hasRole = true
+			break
+		}
+	}
+	if !hasRole {
+		return nil, ErrInvalidCredentials
+	}
+
+	if role == "technician" {
+		active, err := s.repo.IsTechnicianActive(ctx, user.ID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrInvalidCredentials
+			}
+			return nil, fmt.Errorf("check technician active: %w", err)
+		}
+		if !active {
+			return nil, ErrInvalidCredentials
+		}
+	}
+
+	return s.issueTokens(ctx, user, role)
+}
+
+func (s *service) GetUser(ctx context.Context, userID uuid.UUID) (*User, error) {
+	user, err := s.repo.GetUserByID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("get user: %w", err)
+	}
+	return user, nil
 }
 
 func (s *service) IsProfileComplete(ctx context.Context, userID uuid.UUID) (bool, error) {
@@ -180,39 +194,45 @@ func (s *service) CompleteProfile(ctx context.Context, input CompleteProfileInpu
 		return nil, ErrProfileAlreadyComplete
 	}
 
-	fullName := strings.TrimSpace(input.FullName)
-	if fullName == "" {
-		fullName = current.FullName
+	fullName, err := validation.ValidateFullName(input.FullName)
+	if err != nil {
+		return nil, err
 	}
-
+	normalizedPhone, err := validation.NormalizeCambodiaPhone(input.PhoneNumber)
+	if err != nil {
+		return nil, &validation.ValidationError{Message: err.Error()}
+	}
+	addressLabel, err := validation.ValidateAddressLabel(input.AddressLabel)
+	if err != nil {
+		return nil, err
+	}
+	addressLine, err := validation.ValidateAddressLine(input.AddressLine)
+	if err != nil {
+		return nil, err
+	}
+	lat, lng, err := validation.ValidateCoordinates(input.AddressLatitude, input.AddressLongitude)
+	if err != nil {
+		return nil, err
+	}
 	profileImageURL := input.ProfileImageURL
 	if profileImageURL == "" {
 		profileImageURL = current.ProfileImageURL
 	}
 
-	user, err := s.repo.CompleteCustomerProfile(ctx,
-		sqlc.CompleteUserProfileParams{
-			ID:              input.UserID,
-			FullName:        fullName,
-			PhoneNumber:     toNullText(input.PhoneNumber),
-			ProfileImageUrl: toNullText(profileImageURL),
+	user, err := s.repo.CompleteCustomerProfile(ctx, CompleteCustomerProfileParams{
+		UserID:          input.UserID,
+		FullName:        fullName,
+		PhoneNumber:     normalizedPhone,
+		ProfileImageURL: profileImageURL,
+		Address: AddressInput{
+			Label:       addressLabel,
+			AddressLine: addressLine,
+			Latitude:    lat,
+			Longitude:   lng,
 		},
-		sqlc.CreateCustomerAddressParams{
-			UserID:      input.UserID,
-			Label:       input.Address.Label,
-			AddressLine: input.Address.AddressLine,
-			Longitude:   input.Address.Longitude,
-			Latitude:    input.Address.Latitude,
-			IsDefault:   true,
-		},
-	)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("complete profile: %w", err)
-	}
-
-	roles, err := s.repo.GetUserRoles(ctx, input.UserID)
-	if err != nil {
-		return nil, fmt.Errorf("get user roles: %w", err)
 	}
 
 	accessToken, err := GenerateAccessToken(
@@ -220,8 +240,9 @@ func (s *service) CompleteProfile(ctx context.Context, input CompleteProfileInpu
 		s.cfg.AccessTokenTTL,
 		user.ID,
 		user.Email,
-		roleNames(roles),
+		input.ActiveRole,
 		user.IsProfileComplete,
+		false,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("generate access token: %w", err)
@@ -245,9 +266,17 @@ func (s *service) RefreshAccessToken(ctx context.Context, rawRefreshToken string
 		return nil, ErrSessionExpired
 	}
 
-	roles, err := s.repo.GetUserRoles(ctx, result.User.ID)
+	refreshClaims, err := ParseRefreshToken(rawRefreshToken, s.cfg.JWTSecret)
 	if err != nil {
-		return nil, fmt.Errorf("get user roles: %w", err)
+		return nil, fmt.Errorf("parse refresh token: %w", err)
+	}
+
+	var hasShop bool
+	if refreshClaims.Role == "shop_owner" {
+		hasShop, err = s.repo.HasShop(ctx, result.User.ID)
+		if err != nil {
+			return nil, fmt.Errorf("check has shop: %w", err)
+		}
 	}
 
 	accessToken, err := GenerateAccessToken(
@@ -255,8 +284,9 @@ func (s *service) RefreshAccessToken(ctx context.Context, rawRefreshToken string
 		s.cfg.AccessTokenTTL,
 		result.User.ID,
 		result.User.Email,
-		roleNames(roles),
+		refreshClaims.Role,
 		result.User.IsProfileComplete,
+		hasShop,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("generate access token: %w", err)
@@ -265,7 +295,7 @@ func (s *service) RefreshAccessToken(ctx context.Context, rawRefreshToken string
 	out := &TokenRefreshResult{AccessToken: accessToken}
 
 	if time.Until(result.Session.ExpiresAt) < s.cfg.RefreshTokenRenewBefore {
-		newRaw, newHash, err := newRefreshToken()
+		newRaw, newHash, err := newRefreshToken(s.cfg.JWTSecret, s.cfg.RefreshTokenTTL, result.User.ID, result.User.Email, refreshClaims.Role)
 		if err != nil {
 			return nil, err
 		}
@@ -274,7 +304,7 @@ func (s *service) RefreshAccessToken(ctx context.Context, rawRefreshToken string
 			return nil, fmt.Errorf("delete old session: %w", err)
 		}
 
-		if _, err = s.repo.CreateSession(ctx, sqlc.CreateSessionParams{
+		if _, err = s.repo.CreateSession(ctx, CreateSessionParams{
 			UserID:    result.User.ID,
 			TokenHash: newHash,
 			ExpiresAt: time.Now().Add(s.cfg.RefreshTokenTTL),
@@ -303,37 +333,49 @@ func (s *service) LogoutAll(ctx context.Context, userID uuid.UUID) error {
 	return nil
 }
 
-func (s *service) IssueTokensForUser(ctx context.Context, userID uuid.UUID) (*CallbackResult, error) {
+func (s *service) IssueTokensForUser(ctx context.Context, userID uuid.UUID, role string) (*CallbackResult, error) {
 	user, err := s.repo.GetUserByID(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("get user: %w", err)
 	}
-	roles, err := s.repo.GetUserRoles(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("get user roles: %w", err)
-	}
-	return s.issueTokens(ctx, user, roles)
+	return s.issueTokens(ctx, user, role)
 }
 
-func (s *service) issueTokens(ctx context.Context, user *User, roles []Role) (*CallbackResult, error) {
+func (s *service) issueTokens(ctx context.Context, user *User, role string) (*CallbackResult, error) {
+	var hasShop bool
+	if role == "shop_owner" {
+		var err error
+		hasShop, err = s.repo.HasShop(ctx, user.ID)
+		if err != nil {
+			return nil, fmt.Errorf("check has shop: %w", err)
+		}
+	}
+
 	accessToken, err := GenerateAccessToken(
 		s.cfg.JWTSecret,
 		s.cfg.AccessTokenTTL,
 		user.ID,
 		user.Email,
-		roleNames(roles),
+		role,
 		user.IsProfileComplete,
+		hasShop,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("generate access token: %w", err)
 	}
 
-	rawRefresh, hashRefresh, err := newRefreshToken()
+	rawRefresh, hashRefresh, err := newRefreshToken(
+		s.cfg.JWTSecret,
+		s.cfg.RefreshTokenTTL,
+		user.ID,
+		user.Email,
+		role,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	if _, err = s.repo.CreateSession(ctx, sqlc.CreateSessionParams{
+	if _, err = s.repo.CreateSession(ctx, CreateSessionParams{
 		UserID:    user.ID,
 		TokenHash: hashRefresh,
 		ExpiresAt: time.Now().Add(s.cfg.RefreshTokenTTL),
@@ -344,8 +386,9 @@ func (s *service) issueTokens(ctx context.Context, user *User, roles []Role) (*C
 	return &CallbackResult{
 		AccessToken:  accessToken,
 		RefreshToken: rawRefresh,
-		Roles:        roleNames(roles),
+		Role:         role,
 		User:         user,
+		HasShop:      hasShop,
 	}, nil
 }
 
@@ -360,13 +403,13 @@ func (s *service) ensureRole(ctx context.Context, userID uuid.UUID, roleName str
 	return nil
 }
 
-func (s *service) createUserWithRetry(ctx context.Context, params sqlc.CreateUserParams, maxAttempts int) (*User, error) {
+func (s *service) createUserWithRetry(ctx context.Context, params CreateUserWithAccountParams, maxAttempts int) (*User, error) {
 	base := params.Username
 	for attempt := range maxAttempts {
 		if attempt > 0 {
 			params.Username = fmt.Sprintf("%s_%s", base, randomSuffix(4))
 		}
-		user, err := s.repo.CreateUser(ctx, params)
+		user, err := s.repo.CreateUserWithAuthAccount(ctx, params)
 		if err == nil {
 			return user, nil
 		}
@@ -376,7 +419,7 @@ func (s *service) createUserWithRetry(ctx context.Context, params sqlc.CreateUse
 		if isUniqueViolation(err, "users_username_key") {
 			return nil, ErrUsernameTaken
 		}
-		return nil, fmt.Errorf("create user: %w", err)
+		return nil, fmt.Errorf("create user with auth account: %w", err)
 	}
 	return nil, ErrUsernameTaken
 }
@@ -406,20 +449,12 @@ func deriveUsername(email string) string {
 	return clean
 }
 
-func newRefreshToken() (raw, hash string, err error) {
-	raw, err = GenerateRefreshToken()
+func newRefreshToken(secret string, ttl time.Duration, userID uuid.UUID, email, role string) (raw, hash string, err error) {
+	raw, err = GenerateRefreshToken(secret, ttl, userID, email, role)
 	if err != nil {
 		return "", "", fmt.Errorf("generate refresh token: %w", err)
 	}
 	return raw, HashToken(raw), nil
-}
-
-func roleNames(roles []Role) []string {
-	names := make([]string, len(roles))
-	for i, r := range roles {
-		names[i] = r.Name
-	}
-	return names
 }
 
 func isUniqueViolation(err error, constraint string) bool {

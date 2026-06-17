@@ -1,9 +1,7 @@
 package auth
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"time"
@@ -12,23 +10,23 @@ import (
 	"github.com/google/uuid"
 )
 
-const tokenBytesLength = 32
-
 type Claims struct {
 	UserID            uuid.UUID `json:"user_id"`
 	Email             string    `json:"email"`
-	Roles             []string  `json:"roles"`
+	Role              string    `json:"role"`
 	IsProfileComplete bool      `json:"is_profile_complete"`
+	HasShop           bool      `json:"has_shop"`
 	jwt.RegisteredClaims
 }
 
-func GenerateAccessToken(secret string, ttl time.Duration, userID uuid.UUID, email string, roles []string, isProfileComplete bool) (string, error) {
+func GenerateAccessToken(secret string, ttl time.Duration, userID uuid.UUID, email, role string, isProfileComplete, hasShop bool) (string, error) {
 	now := time.Now()
 	claims := Claims{
 		UserID:            userID,
 		Email:             email,
-		Roles:             roles,
+		Role:              role,
 		IsProfileComplete: isProfileComplete,
+		HasShop:           hasShop,
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
@@ -39,6 +37,26 @@ func GenerateAccessToken(secret string, ttl time.Duration, userID uuid.UUID, ema
 	signed, err := token.SignedString([]byte(secret))
 	if err != nil {
 		return "", fmt.Errorf("sign access token: %w", err)
+	}
+	return signed, nil
+}
+
+func GenerateRefreshToken(secret string, ttl time.Duration, userID uuid.UUID, email, role string) (string, error) {
+	now := time.Now()
+	claims := Claims{
+		UserID: userID,
+		Email:  email,
+		Role:   role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+			ID:        uuid.NewString(),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	signed, err := token.SignedString([]byte(secret))
+	if err != nil {
+		return "", fmt.Errorf("sign refresh token: %w", err)
 	}
 	return signed, nil
 }
@@ -59,12 +77,20 @@ func ParseAccessToken(tokenString, secret string) (*Claims, error) {
 	return nil, fmt.Errorf("invalid access token claims")
 }
 
-func GenerateRefreshToken() (string, error) {
-	b := make([]byte, tokenBytesLength)
-	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("generate refresh token: %w", err)
+func ParseRefreshToken(tokenString, secret string) (*Claims, error) {
+	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, jwt.ErrSignatureInvalid
+		}
+		return []byte(secret), nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("parse refresh token: %w", err)
 	}
-	return base64.URLEncoding.EncodeToString(b), nil
+	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
+		return claims, nil
+	}
+	return nil, fmt.Errorf("invalid refresh token claims")
 }
 
 func HashToken(token string) string {
