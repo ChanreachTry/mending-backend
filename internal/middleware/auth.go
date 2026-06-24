@@ -2,8 +2,6 @@ package middleware
 
 import (
 	"net/http"
-	"slices"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -13,19 +11,13 @@ import (
 
 func RequireAuth(cfg *config.AuthConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		header := c.GetHeader("Authorization")
-		if header == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing Authorization header"})
+		token, err := c.Cookie("access_token")
+		if err != nil || token == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid token"})
 			return
 		}
 
-		parts := strings.SplitN(header, " ", 2)
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "malformed Authorization header"})
-			return
-		}
-
-		claims, err := auth.ParseAccessToken(parts[1], cfg.JWTSecret)
+		claims, err := auth.ParseAccessToken(token, cfg.JWTSecret)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
 			return
@@ -45,7 +37,7 @@ func RequireRole(roles ...string) gin.HandlerFunc {
 		}
 		claims := v.(*auth.Claims)
 		for _, required := range roles {
-			if slices.Contains(claims.Roles, required) {
+			if claims.Role == required {
 				c.Next()
 				return
 			}
