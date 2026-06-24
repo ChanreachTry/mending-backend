@@ -6,12 +6,12 @@ CREATE TYPE auth_provider AS ENUM ('local', 'google');
 CREATE TYPE booking_type AS ENUM ('in_store', 'on_site');
 CREATE TYPE booking_status AS ENUM ('pending', 'confirmed', 'rejected', 'cancelled', 'assigned', 'on_the_way', 'arrived', 'checking', 'repairing', 'completed');
 CREATE TYPE booking_service_status AS ENUM ('pending', 'repairing', 'completed', 'cancelled');
-CREATE TYPE contact_type AS ENUM ('phone', 'email', 'url');
+CREATE TYPE contact_type AS ENUM ('phone', 'email', 'link');
 CREATE TYPE invoice_status AS ENUM ('draft', 'finalized');
 CREATE TYPE registration_status AS ENUM ('pending', 'approved', 'rejected');
 CREATE TYPE reschedule_status AS ENUM ('pending', 'approved', 'rejected');
 CREATE TYPE service_mode AS ENUM ('in_store', 'on_site', 'both');
-CREATE TYPE service_type AS ENUM ('standard', 'diagnostic');
+CREATE TYPE service_type AS ENUM ('repair', 'diagnostic');
 CREATE TYPE shop_status AS ENUM ('pending', 'approved', 'rejected');
 CREATE TYPE pricing_mode AS ENUM ('fixed', 'range');
 

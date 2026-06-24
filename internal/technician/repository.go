@@ -36,26 +36,19 @@ func NewRepository(pool *pgxpool.Pool) Repository {
 }
 
 func (r *repository) GetShopState(ctx context.Context, ownerID uuid.UUID) (uuid.UUID, string, bool, error) {
-	var shopID uuid.UUID
-	var status string
-	err := r.pool.QueryRow(ctx,
-		"SELECT id, status::text FROM shops WHERE owner_id = $1",
-		ownerID,
-	).Scan(&shopID, &status)
+	row, err := sqlc.New(r.pool).GetOwnerShopState(ctx, ownerID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return uuid.Nil, "", false, nil
 		}
 		return uuid.Nil, "", false, fmt.Errorf("get shop state: %w", err)
 	}
-	return shopID, status, true, nil
+	return row.ID, row.Status, true, nil
 }
 
 func (r *repository) CreateTechnician(ctx context.Context, input CreateTechnicianInput) (*TechnicianInfo, error) {
-	var usernameExists bool
-	if err := r.pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)", input.Username,
-	).Scan(&usernameExists); err != nil {
+	usernameExists, err := sqlc.New(r.pool).CheckUsernameExists(ctx, input.Username)
+	if err != nil {
 		return nil, fmt.Errorf("check username: %w", err)
 	}
 	if usernameExists {
@@ -78,11 +71,11 @@ func (r *repository) CreateTechnician(ctx context.Context, input CreateTechnicia
 	user, err := q.CreateUser(ctx, sqlc.CreateUserParams{
 		FullName:          input.FullName,
 		Username:          input.Username,
-		Email:             pgtype.Text{Valid: false},
+		Email:             pgtype.Text{String: input.Email, Valid: input.Email != ""},
 		PhoneNumber:       toNullText(input.PhoneNumber),
 		ProfileImageUrl:   toNullText(input.ProfileImageURL),
 		IsEmailVerified:   false,
-		IsProfileComplete: true,
+		IsProfileComplete: false,
 	})
 	if err != nil {
 		if isUniqueViolation(err, "users_username_key") {
@@ -114,12 +107,11 @@ func (r *repository) CreateTechnician(ctx context.Context, input CreateTechnicia
 		return nil, fmt.Errorf("assign technician role: %w", err)
 	}
 
-	var techID uuid.UUID
-	var createdAt time.Time
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO technicians (shop_id, user_id) VALUES ($1, $2)
-		RETURNING id, created_at
-	`, input.ShopID, user.ID).Scan(&techID, &createdAt); err != nil {
+	tech, err := q.CreateTechnicianRecord(ctx, sqlc.CreateTechnicianRecordParams{
+		ShopID: input.ShopID,
+		UserID: user.ID,
+	})
+	if err != nil {
 		return nil, fmt.Errorf("create technician record: %w", err)
 	}
 
@@ -135,10 +127,13 @@ func (r *repository) CreateTechnician(ctx context.Context, input CreateTechnicia
 				return nil, fmt.Errorf("end_time day %d: %w", e.DayOfWeek, err)
 			}
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO technician_schedules (technician_id, day_of_week, is_off, start_time, end_time)
-			VALUES ($1, $2, $3, $4, $5)
-		`, techID, e.DayOfWeek, e.IsOff, startTime, endTime); err != nil {
+		if err := q.CreateTechnicianSchedule(ctx, sqlc.CreateTechnicianScheduleParams{
+			TechnicianID: tech.ID,
+			DayOfWeek:    e.DayOfWeek,
+			IsOff:        e.IsOff,
+			StartTime:    startTime,
+			EndTime:      endTime,
+		}); err != nil {
 			return nil, fmt.Errorf("insert schedule day %d: %w", e.DayOfWeek, err)
 		}
 		entry := ScheduleEntry{DayOfWeek: e.DayOfWeek, IsOff: e.IsOff}
@@ -154,14 +149,14 @@ func (r *repository) CreateTechnician(ctx context.Context, input CreateTechnicia
 	}
 
 	info := &TechnicianInfo{
-		ID:        techID,
+		ID:        tech.ID,
 		UserID:    user.ID,
 		FullName:  user.FullName,
 		Username:  user.Username,
 		Email:     user.Email.String,
 		IsActive:  true,
 		Schedule:  schedule,
-		CreatedAt: createdAt,
+		CreatedAt: tech.CreatedAt,
 	}
 	if user.PhoneNumber.Valid {
 		info.PhoneNumber = user.PhoneNumber.String
@@ -173,99 +168,74 @@ func (r *repository) CreateTechnician(ctx context.Context, input CreateTechnicia
 }
 
 func (r *repository) GetTechnician(ctx context.Context, techID, shopID uuid.UUID) (*TechnicianInfo, error) {
-	var info TechnicianInfo
-	var phoneNumber, profileImageURL pgtype.Text
-	err := r.pool.QueryRow(ctx, `
-		SELECT t.id, t.user_id, u.full_name, u.username,
-		       COALESCE(u.email, ''), u.phone_number, u.profile_image_url,
-		       t.is_active, t.created_at
-		FROM technicians t
-		JOIN users u ON u.id = t.user_id
-		WHERE t.id = $1 AND t.shop_id = $2
-	`, techID, shopID).Scan(
-		&info.ID, &info.UserID, &info.FullName, &info.Username,
-		&info.Email, &phoneNumber, &profileImageURL,
-		&info.IsActive, &info.CreatedAt,
-	)
+	q := sqlc.New(r.pool)
+
+	row, err := q.GetTechnicianByID(ctx, sqlc.GetTechnicianByIDParams{ID: techID, ShopID: shopID})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrTechnicianNotFound
 		}
 		return nil, fmt.Errorf("get technician: %w", err)
 	}
-	if phoneNumber.Valid {
-		info.PhoneNumber = phoneNumber.String
-	}
-	if profileImageURL.Valid {
-		info.ProfileImageURL = profileImageURL.String
-	}
+	info := technicianRowToInfo(row.ID, row.UserID, row.FullName, row.Username, row.Email, row.PhoneNumber, row.ProfileImageUrl, row.IsActive, row.CreatedAt)
 
-	info.Schedule = []ScheduleEntry{}
-	rows, err := r.pool.Query(ctx, `
-		SELECT id, day_of_week, is_off, start_time, end_time
-		FROM technician_schedules
-		WHERE technician_id = $1
-		ORDER BY day_of_week
-	`, techID)
+	scheduleRows, err := q.ListTechnicianSchedule(ctx, techID)
 	if err != nil {
 		return nil, fmt.Errorf("query schedule: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var e ScheduleEntry
-		var startTime, endTime pgtype.Time
-		if err := rows.Scan(&e.ID, &e.DayOfWeek, &e.IsOff, &startTime, &endTime); err != nil {
-			return nil, fmt.Errorf("scan schedule: %w", err)
-		}
-		if !e.IsOff {
-			e.StartTime = formatTime(startTime)
-			e.EndTime = formatTime(endTime)
-		}
-		info.Schedule = append(info.Schedule, e)
+	info.Schedule = make([]ScheduleEntry, len(scheduleRows))
+	for i, s := range scheduleRows {
+		info.Schedule[i] = scheduleRowToEntry(s.ID, s.DayOfWeek, s.IsOff, s.StartTime, s.EndTime)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate schedule: %w", err)
-	}
+
 	return &info, nil
 }
 
 func (r *repository) ListTechnicians(ctx context.Context, shopID uuid.UUID) ([]TechnicianInfo, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT t.id, t.user_id, u.full_name, u.username,
-		       COALESCE(u.email, ''), u.phone_number, u.profile_image_url,
-		       t.is_active, t.created_at
-		FROM technicians t
-		JOIN users u ON u.id = t.user_id
-		WHERE t.shop_id = $1 AND t.is_active = TRUE
-		ORDER BY t.created_at DESC
-	`, shopID)
+	q := sqlc.New(r.pool)
+
+	rows, err := q.ListShopTechnicians(ctx, shopID)
 	if err != nil {
 		return nil, fmt.Errorf("list technicians: %w", err)
 	}
-	defer rows.Close()
 
-	items := []TechnicianInfo{}
-	for rows.Next() {
-		var info TechnicianInfo
-		var phoneNumber, profileImageURL pgtype.Text
-		if err := rows.Scan(
-			&info.ID, &info.UserID, &info.FullName, &info.Username,
-			&info.Email, &phoneNumber, &profileImageURL,
-			&info.IsActive, &info.CreatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan technician: %w", err)
-		}
-		if phoneNumber.Valid {
-			info.PhoneNumber = phoneNumber.String
-		}
-		if profileImageURL.Valid {
-			info.ProfileImageURL = profileImageURL.String
-		}
-		items = append(items, info)
+	items := make([]TechnicianInfo, len(rows))
+	idxByID := make(map[uuid.UUID]int, len(rows))
+	for i, row := range rows {
+		items[i] = technicianRowToInfo(row.ID, row.UserID, row.FullName, row.Username, row.Email, row.PhoneNumber, row.ProfileImageUrl, row.IsActive, row.CreatedAt)
+		items[i].IsBusy = row.IsBusy
+		items[i].Schedule = []ScheduleEntry{}
+		idxByID[row.ID] = i
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate technicians: %w", err)
+	if len(items) == 0 {
+		return items, nil
 	}
+
+	scheduleRows, err := q.ListShopTechnicianSchedules(ctx, shopID)
+	if err != nil {
+		return nil, fmt.Errorf("list schedules: %w", err)
+	}
+	for _, s := range scheduleRows {
+		if idx, ok := idxByID[s.TechnicianID]; ok {
+			items[idx].Schedule = append(items[idx].Schedule, scheduleRowToEntry(s.ID, s.DayOfWeek, s.IsOff, s.StartTime, s.EndTime))
+		}
+	}
+
+	taskRows, err := q.ListShopTechnicianActiveTasks(ctx, shopID)
+	if err != nil {
+		return nil, fmt.Errorf("list active tasks: %w", err)
+	}
+	for _, t := range taskRows {
+		if idx, ok := idxByID[t.TechnicianID]; ok {
+			items[idx].AssignedTasks = append(items[idx].AssignedTasks, TaskWindow{
+				BookingID:              t.BookingID,
+				Status:                 string(t.Status),
+				ScheduledTime:          t.ScheduledTime,
+				TotalEstimatedDuration: int(t.TotalEstimatedDuration),
+			})
+		}
+	}
+
 	return items, nil
 }
 
@@ -276,27 +246,24 @@ func (r *repository) UpdateTechnician(ctx context.Context, techID, shopID uuid.U
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	var userID uuid.UUID
-	if err := tx.QueryRow(ctx,
-		"SELECT user_id FROM technicians WHERE id = $1 AND shop_id = $2 AND is_active = TRUE",
-		techID, shopID,
-	).Scan(&userID); err != nil {
+	q := sqlc.New(tx)
+
+	userID, err := q.GetActiveTechnicianUserID(ctx, sqlc.GetActiveTechnicianUserIDParams{ID: techID, ShopID: shopID})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrTechnicianNotFound
 		}
 		return fmt.Errorf("get technician: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE users
-		SET
-			full_name         = COALESCE($1, full_name),
-			username          = COALESCE($2, username),
-			phone_number      = COALESCE($3, phone_number),
-			profile_image_url = COALESCE($4, profile_image_url),
-			updated_at        = NOW()
-		WHERE id = $5
-	`, input.FullName, input.Username, input.PhoneNumber, input.ProfileImageURL, userID); err != nil {
+	if err := q.PatchTechnicianUser(ctx, sqlc.PatchTechnicianUserParams{
+		FullName:        nullableText(input.FullName),
+		Username:        nullableText(input.Username),
+		PhoneNumber:     nullableText(input.PhoneNumber),
+		ProfileImageUrl: nullableText(input.ProfileImageURL),
+		Email:           nullableText(input.Email),
+		ID:              userID,
+	}); err != nil {
 		if isUniqueViolation(err, "users_username_key") {
 			return ErrUsernameTaken
 		}
@@ -308,18 +275,16 @@ func (r *repository) UpdateTechnician(ctx context.Context, techID, shopID uuid.U
 		if err != nil {
 			return fmt.Errorf("hash password: %w", err)
 		}
-		if _, err := tx.Exec(ctx,
-			"UPDATE auth_accounts SET password_hash = $1 WHERE user_id = $2 AND provider = 'local'",
-			string(hash), userID,
-		); err != nil {
+		if err := q.UpdatePasswordHash(ctx, sqlc.UpdatePasswordHashParams{
+			PasswordHash: pgtype.Text{String: string(hash), Valid: true},
+			UserID:       userID,
+		}); err != nil {
 			return fmt.Errorf("update password: %w", err)
 		}
 	}
 
 	if input.Schedule != nil {
-		if _, err := tx.Exec(ctx,
-			"DELETE FROM technician_schedules WHERE technician_id = $1", techID,
-		); err != nil {
+		if err := q.ClearTechnicianSchedule(ctx, techID); err != nil {
 			return fmt.Errorf("clear schedule: %w", err)
 		}
 		for _, e := range *input.Schedule {
@@ -332,10 +297,13 @@ func (r *repository) UpdateTechnician(ctx context.Context, techID, shopID uuid.U
 					return fmt.Errorf("end_time day %d: %w", e.DayOfWeek, err)
 				}
 			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO technician_schedules (technician_id, day_of_week, is_off, start_time, end_time)
-				VALUES ($1, $2, $3, $4, $5)
-			`, techID, e.DayOfWeek, e.IsOff, startTime, endTime); err != nil {
+			if err := q.CreateTechnicianSchedule(ctx, sqlc.CreateTechnicianScheduleParams{
+				TechnicianID: techID,
+				DayOfWeek:    e.DayOfWeek,
+				IsOff:        e.IsOff,
+				StartTime:    startTime,
+				EndTime:      endTime,
+			}); err != nil {
 				return fmt.Errorf("insert schedule day %d: %w", e.DayOfWeek, err)
 			}
 		}
@@ -345,26 +313,22 @@ func (r *repository) UpdateTechnician(ctx context.Context, techID, shopID uuid.U
 }
 
 func (r *repository) DeleteTechnician(ctx context.Context, techID, shopID uuid.UUID) error {
-	result, err := r.pool.Exec(ctx,
-		"UPDATE technicians SET is_active = FALSE WHERE id = $1 AND shop_id = $2 AND is_active = TRUE",
-		techID, shopID,
-	)
+	rowsAffected, err := sqlc.New(r.pool).DeactivateTechnician(ctx, sqlc.DeactivateTechnicianParams{ID: techID, ShopID: shopID})
 	if err != nil {
 		return fmt.Errorf("delete technician: %w", err)
 	}
-	if result.RowsAffected() == 0 {
+	if rowsAffected == 0 {
 		return ErrTechnicianNotFound
 	}
 	return nil
 }
 
-
 func (r *repository) CheckEmailExists(ctx context.Context, email string, excludeUserID uuid.UUID) (bool, error) {
-	var exists bool
-	if err := r.pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND id != $2)",
-		email, excludeUserID,
-	).Scan(&exists); err != nil {
+	exists, err := sqlc.New(r.pool).CheckEmailExistsExcluding(ctx, sqlc.CheckEmailExistsExcludingParams{
+		Email:         pgtype.Text{String: email, Valid: true},
+		ExcludeUserID: excludeUserID,
+	})
+	if err != nil {
 		return false, fmt.Errorf("check email: %w", err)
 	}
 	return exists, nil
@@ -372,8 +336,45 @@ func (r *repository) CheckEmailExists(ctx context.Context, email string, exclude
 
 // -- helpers --
 
+func technicianRowToInfo(id, userID uuid.UUID, fullName, username, email string, phoneNumber, profileImageURL pgtype.Text, isActive bool, createdAt time.Time) TechnicianInfo {
+	info := TechnicianInfo{
+		ID:        id,
+		UserID:    userID,
+		FullName:  fullName,
+		Username:  username,
+		Email:     email,
+		IsActive:  isActive,
+		CreatedAt: createdAt,
+	}
+	if phoneNumber.Valid {
+		info.PhoneNumber = phoneNumber.String
+	}
+	if profileImageURL.Valid {
+		info.ProfileImageURL = profileImageURL.String
+	}
+	return info
+}
+
+func scheduleRowToEntry(id uuid.UUID, dayOfWeek int16, isOff bool, startTime, endTime pgtype.Time) ScheduleEntry {
+	e := ScheduleEntry{ID: id, DayOfWeek: dayOfWeek, IsOff: isOff}
+	if !isOff {
+		e.StartTime = formatTime(startTime)
+		e.EndTime = formatTime(endTime)
+	}
+	return e
+}
+
 func toNullText(s string) pgtype.Text {
 	return pgtype.Text{String: s, Valid: s != ""}
+}
+
+// nullableText converts a *string PATCH field into a pgtype.Text where a nil
+// pointer means "leave the column unchanged" (NULL, picked up by COALESCE).
+func nullableText(s *string) pgtype.Text {
+	if s == nil {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: *s, Valid: true}
 }
 
 func formatTime(t pgtype.Time) string {

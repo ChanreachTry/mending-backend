@@ -27,6 +27,7 @@ type Repository interface {
 	GetAddress(ctx context.Context, id, userID uuid.UUID) (*Address, error)
 	UpdateAddress(ctx context.Context, arg sqlc.UpdateCustomerAddressParams) (*Address, error)
 	SetDefaultAddress(ctx context.Context, id, userID uuid.UUID) error
+	UnsetDefaultAddress(ctx context.Context, id, userID uuid.UUID) error
 	DeleteAddress(ctx context.Context, id, userID uuid.UUID) error
 }
 
@@ -203,6 +204,16 @@ func (r *repository) SetDefaultAddress(ctx context.Context, id, userID uuid.UUID
 		UserID: userID,
 	}); err != nil {
 		return fmt.Errorf("set default address: %w", err)
+	}
+	return nil
+}
+
+func (r *repository) UnsetDefaultAddress(ctx context.Context, id, userID uuid.UUID) error {
+	if err := r.queries.UnsetDefaultCustomerAddress(ctx, sqlc.UnsetDefaultCustomerAddressParams{
+		ID:     id,
+		UserID: userID,
+	}); err != nil {
+		return fmt.Errorf("unset default address: %w", err)
 	}
 	return nil
 }

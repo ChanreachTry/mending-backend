@@ -36,7 +36,7 @@ func RegisterRoutes(
 		return nil, fmt.Errorf("register google provider: %w", err)
 	}
 
-	svc := NewService(NewRepository(pool), registry, &cfg.Auth)
+	svc := NewService(NewRepository(pool), registry, &cfg.Auth, store, logger)
 	h := NewHandler(svc, cfg, store, logger, shopState)
 
 	rg.GET("/customer/google", limiters.OAuthInit, h.loginAsCustomer)

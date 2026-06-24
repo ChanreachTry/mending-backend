@@ -7,9 +7,51 @@ package sqlc
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const approveShopRegistration = `-- name: ApproveShopRegistration :one
+UPDATE shop_registrations
+SET status           = 'approved'::registration_status,
+    reviewer_id      = $1,
+    rejection_reason = NULL,
+    reviewed_at      = NOW()
+WHERE id = $2 AND status = 'pending'::registration_status
+RETURNING shop_id, submitter_id
+`
+
+type ApproveShopRegistrationParams struct {
+	ReviewerID pgtype.UUID `json:"reviewer_id"`
+	ID         uuid.UUID   `json:"id"`
+}
+
+type ApproveShopRegistrationRow struct {
+	ShopID      uuid.UUID `json:"shop_id"`
+	SubmitterID uuid.UUID `json:"submitter_id"`
+}
+
+func (q *Queries) ApproveShopRegistration(ctx context.Context, arg ApproveShopRegistrationParams) (ApproveShopRegistrationRow, error) {
+	row := q.db.QueryRow(ctx, approveShopRegistration, arg.ReviewerID, arg.ID)
+	var i ApproveShopRegistrationRow
+	err := row.Scan(&i.ShopID, &i.SubmitterID)
+	return i, err
+}
+
+const countShopRegistrations = `-- name: CountShopRegistrations :one
+SELECT COUNT(*)
+FROM shop_registrations sr
+WHERE $1::text = '' OR sr.status::text = $1
+`
+
+func (q *Queries) CountShopRegistrations(ctx context.Context, status string) (int64, error) {
+	row := q.db.QueryRow(ctx, countShopRegistrations, status)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
 
 const createShopRegistration = `-- name: CreateShopRegistration :one
 INSERT INTO shop_registrations (shop_id, submitter_id)
@@ -36,4 +78,195 @@ func (q *Queries) CreateShopRegistration(ctx context.Context, arg CreateShopRegi
 		&i.ReviewedAt,
 	)
 	return i, err
+}
+
+const getShopRegistrationDetail = `-- name: GetShopRegistrationDetail :one
+SELECT
+  sr.id,
+  sr.status::text AS status,
+  COALESCE(sr.rejection_reason, '') AS rejection_reason,
+  sr.submitted_at,
+  sr.reviewed_at,
+  s.id AS shop_id,
+  s.name AS shop_name,
+  s.status::text AS shop_status,
+  COALESCE(s.description, '') AS shop_description,
+  s.address_line,
+  COALESCE(ST_X(s.location::geometry), 0)::float8 AS longitude,
+  COALESCE(ST_Y(s.location::geometry), 0)::float8 AS latitude,
+  s.service_mode::text AS service_mode,
+  COALESCE(s.profile_image_url, '') AS shop_profile_image_url,
+  COALESCE(s.cover_image_url, '') AS shop_cover_image_url,
+  s.created_at AS shop_created_at,
+  u.id AS owner_id,
+  u.full_name AS owner_full_name,
+  COALESCE(u.email, '') AS owner_email,
+  COALESCE(u.phone_number, '') AS owner_phone_number,
+  COALESCE(u.profile_image_url, '') AS owner_profile_image_url
+FROM shop_registrations sr
+JOIN shops s ON s.id = sr.shop_id
+JOIN users u ON u.id = sr.submitter_id
+WHERE sr.id = $1
+`
+
+type GetShopRegistrationDetailRow struct {
+	ID                   uuid.UUID          `json:"id"`
+	Status               string             `json:"status"`
+	RejectionReason      string             `json:"rejection_reason"`
+	SubmittedAt          time.Time          `json:"submitted_at"`
+	ReviewedAt           pgtype.Timestamptz `json:"reviewed_at"`
+	ShopID               uuid.UUID          `json:"shop_id"`
+	ShopName             string             `json:"shop_name"`
+	ShopStatus           string             `json:"shop_status"`
+	ShopDescription      string             `json:"shop_description"`
+	AddressLine          string             `json:"address_line"`
+	Longitude            float64            `json:"longitude"`
+	Latitude             float64            `json:"latitude"`
+	ServiceMode          string             `json:"service_mode"`
+	ShopProfileImageUrl  string             `json:"shop_profile_image_url"`
+	ShopCoverImageUrl    string             `json:"shop_cover_image_url"`
+	ShopCreatedAt        time.Time          `json:"shop_created_at"`
+	OwnerID              uuid.UUID          `json:"owner_id"`
+	OwnerFullName        string             `json:"owner_full_name"`
+	OwnerEmail           string             `json:"owner_email"`
+	OwnerPhoneNumber     string             `json:"owner_phone_number"`
+	OwnerProfileImageUrl string             `json:"owner_profile_image_url"`
+}
+
+func (q *Queries) GetShopRegistrationDetail(ctx context.Context, id uuid.UUID) (GetShopRegistrationDetailRow, error) {
+	row := q.db.QueryRow(ctx, getShopRegistrationDetail, id)
+	var i GetShopRegistrationDetailRow
+	err := row.Scan(
+		&i.ID,
+		&i.Status,
+		&i.RejectionReason,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
+		&i.ShopID,
+		&i.ShopName,
+		&i.ShopStatus,
+		&i.ShopDescription,
+		&i.AddressLine,
+		&i.Longitude,
+		&i.Latitude,
+		&i.ServiceMode,
+		&i.ShopProfileImageUrl,
+		&i.ShopCoverImageUrl,
+		&i.ShopCreatedAt,
+		&i.OwnerID,
+		&i.OwnerFullName,
+		&i.OwnerEmail,
+		&i.OwnerPhoneNumber,
+		&i.OwnerProfileImageUrl,
+	)
+	return i, err
+}
+
+const listShopRegistrations = `-- name: ListShopRegistrations :many
+SELECT
+  sr.id,
+  sr.status::text AS status,
+  sr.submitted_at,
+  sr.reviewed_at,
+  s.id AS shop_id,
+  s.name AS shop_name,
+  u.id AS owner_id,
+  u.full_name AS owner_full_name,
+  COALESCE(u.email, '') AS owner_email,
+  COALESCE(u.profile_image_url, '') AS owner_profile_image_url
+FROM shop_registrations sr
+JOIN shops s ON s.id = sr.shop_id
+JOIN users u ON u.id = sr.submitter_id
+WHERE $1::text = '' OR sr.status::text = $1
+ORDER BY sr.submitted_at DESC
+LIMIT $3 OFFSET $2
+`
+
+type ListShopRegistrationsParams struct {
+	Status string `json:"status"`
+	Off    int32  `json:"off"`
+	Lim    int32  `json:"lim"`
+}
+
+type ListShopRegistrationsRow struct {
+	ID                   uuid.UUID          `json:"id"`
+	Status               string             `json:"status"`
+	SubmittedAt          time.Time          `json:"submitted_at"`
+	ReviewedAt           pgtype.Timestamptz `json:"reviewed_at"`
+	ShopID               uuid.UUID          `json:"shop_id"`
+	ShopName             string             `json:"shop_name"`
+	OwnerID              uuid.UUID          `json:"owner_id"`
+	OwnerFullName        string             `json:"owner_full_name"`
+	OwnerEmail           string             `json:"owner_email"`
+	OwnerProfileImageUrl string             `json:"owner_profile_image_url"`
+}
+
+func (q *Queries) ListShopRegistrations(ctx context.Context, arg ListShopRegistrationsParams) ([]ListShopRegistrationsRow, error) {
+	rows, err := q.db.Query(ctx, listShopRegistrations, arg.Status, arg.Off, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListShopRegistrationsRow{}
+	for rows.Next() {
+		var i ListShopRegistrationsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Status,
+			&i.SubmittedAt,
+			&i.ReviewedAt,
+			&i.ShopID,
+			&i.ShopName,
+			&i.OwnerID,
+			&i.OwnerFullName,
+			&i.OwnerEmail,
+			&i.OwnerProfileImageUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const rejectShopRegistration = `-- name: RejectShopRegistration :one
+UPDATE shop_registrations
+SET status           = 'rejected'::registration_status,
+    reviewer_id      = $1,
+    rejection_reason = $2,
+    reviewed_at      = NOW()
+WHERE id = $3 AND status = 'pending'::registration_status
+RETURNING shop_id, submitter_id
+`
+
+type RejectShopRegistrationParams struct {
+	ReviewerID      pgtype.UUID `json:"reviewer_id"`
+	RejectionReason pgtype.Text `json:"rejection_reason"`
+	ID              uuid.UUID   `json:"id"`
+}
+
+type RejectShopRegistrationRow struct {
+	ShopID      uuid.UUID `json:"shop_id"`
+	SubmitterID uuid.UUID `json:"submitter_id"`
+}
+
+func (q *Queries) RejectShopRegistration(ctx context.Context, arg RejectShopRegistrationParams) (RejectShopRegistrationRow, error) {
+	row := q.db.QueryRow(ctx, rejectShopRegistration, arg.ReviewerID, arg.RejectionReason, arg.ID)
+	var i RejectShopRegistrationRow
+	err := row.Scan(&i.ShopID, &i.SubmitterID)
+	return i, err
+}
+
+const shopRegistrationExists = `-- name: ShopRegistrationExists :one
+SELECT EXISTS(SELECT 1 FROM shop_registrations WHERE id = $1)
+`
+
+func (q *Queries) ShopRegistrationExists(ctx context.Context, id uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, shopRegistrationExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }

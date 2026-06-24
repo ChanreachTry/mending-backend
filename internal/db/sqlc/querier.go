@@ -12,8 +12,38 @@ import (
 )
 
 type Querier interface {
+	// ---- booking create ----
+	// Serializes concurrent create-booking attempts that share the same
+	// customer+shop+scheduled_time (e.g. a double-click or a client retry),
+	// released automatically at transaction end.
+	AcquireBookingCreationLock(ctx context.Context, lockKey string) error
+	ApproveShopRegistration(ctx context.Context, arg ApproveShopRegistrationParams) (ApproveShopRegistrationRow, error)
 	AssignRoleToUser(ctx context.Context, arg AssignRoleToUserParams) error
+	CancelBookingWithReason(ctx context.Context, arg CancelBookingWithReasonParams) error
+	// True if this customer already submitted an equivalent (not yet
+	// rejected/cancelled) booking for this shop+time in the last 30 seconds.
+	CheckDuplicateBookingRequest(ctx context.Context, arg CheckDuplicateBookingRequestParams) (bool, error)
+	CheckEmailExistsExcluding(ctx context.Context, arg CheckEmailExistsExcludingParams) (bool, error)
+	// ---- reschedule requests ----
+	CheckPendingRescheduleExists(ctx context.Context, bookingID uuid.UUID) (bool, error)
+	// scheduled_time/end_time are the candidate booking's start/end, precomputed
+	// by the caller (avoids repeating duration arithmetic across the query, which
+	// also works around an sqlc named-parameter rewriter bug with repeated casts).
+	// end_time_of_day duplicates end_time's value under its own name so sqlc
+	// doesn't have to infer one Go type for two different casts of the same param.
+	// exclude_booking_id (pass the zero UUID for none) lets a reschedule flow
+	// exclude that booking's own current assignment from the conflict check.
+	CheckShopSlotAvailable(ctx context.Context, arg CheckShopSlotAvailableParams) (bool, error)
+	// ---- technician assignment ----
+	CheckTechnicianActiveForShop(ctx context.Context, arg CheckTechnicianActiveForShopParams) (bool, error)
+	CheckTechnicianAvailable(ctx context.Context, arg CheckTechnicianAvailableParams) (bool, error)
+	CheckUsernameExists(ctx context.Context, username string) (bool, error)
+	ClearTechnicianSchedule(ctx context.Context, technicianID uuid.UUID) error
 	CompleteUserProfile(ctx context.Context, arg CompleteUserProfileParams) (User, error)
+	// Used to cap how many unconfirmed (pending) booking requests one customer
+	// may have open at a single shop at once.
+	CountPendingCustomerBookingsAtShop(ctx context.Context, arg CountPendingCustomerBookingsAtShopParams) (int32, error)
+	CountShopRegistrations(ctx context.Context, status string) (int64, error)
 	CreateAuthAccount(ctx context.Context, arg CreateAuthAccountParams) error
 	CreateCustomerAddress(ctx context.Context, arg CreateCustomerAddressParams) (CreateCustomerAddressRow, error)
 	CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error)
@@ -24,34 +54,152 @@ type Querier interface {
 	CreateShopContact(ctx context.Context, arg CreateShopContactParams) error
 	CreateShopOperatingHour(ctx context.Context, arg CreateShopOperatingHourParams) error
 	CreateShopRegistration(ctx context.Context, arg CreateShopRegistrationParams) (ShopRegistration, error)
+	CreateTechnicianRecord(ctx context.Context, arg CreateTechnicianRecordParams) (CreateTechnicianRecordRow, error)
+	CreateTechnicianSchedule(ctx context.Context, arg CreateTechnicianScheduleParams) error
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
+	DeactivateTechnician(ctx context.Context, arg DeactivateTechnicianParams) (int64, error)
 	DeleteAllUserSessions(ctx context.Context, userID uuid.UUID) error
+	DeleteBookingAssignmentForTechnician(ctx context.Context, arg DeleteBookingAssignmentForTechnicianParams) error
 	DeleteCustomerAddress(ctx context.Context, arg DeleteCustomerAddressParams) error
 	DeleteExpiredSessions(ctx context.Context) error
 	DeleteService(ctx context.Context, arg DeleteServiceParams) (int64, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
+	DeleteShopCategoriesByShop(ctx context.Context, shopID uuid.UUID) error
+	DeleteShopContacts(ctx context.Context, shopID uuid.UUID) error
+	DeleteShopOperatingHours(ctx context.Context, shopID uuid.UUID) error
+	DiscoverShops(ctx context.Context, arg DiscoverShopsParams) ([]DiscoverShopsRow, error)
+	// ExpirePendingRescheduleRequests auto-declines any reschedule proposal
+	// still awaiting a response once the booking itself is rejected or
+	// cancelled, so a stale "pending" request can't later be approved against
+	// a booking that's no longer active.
+	ExpirePendingRescheduleRequests(ctx context.Context, bookingID uuid.UUID) error
+	GetActiveTechnicianUserID(ctx context.Context, arg GetActiveTechnicianUserIDParams) (uuid.UUID, error)
 	GetAdminUsers(ctx context.Context) ([]GetAdminUsersRow, error)
 	GetAuthAccountByProvider(ctx context.Context, arg GetAuthAccountByProviderParams) (GetAuthAccountByProviderRow, error)
+	GetBookingCustomerID(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
+	// GetBookingDetailByID is unscoped by caller (no customer/shop filter) —
+	// only for internal use building notification/email content after an
+	// action has already been authorized, never exposed directly to a handler.
+	GetBookingDetailByID(ctx context.Context, bookingID uuid.UUID) (GetBookingDetailByIDRow, error)
+	// ---- booking detail fetch ----
+	GetBookingDetailForCustomer(ctx context.Context, arg GetBookingDetailForCustomerParams) (GetBookingDetailForCustomerRow, error)
+	GetBookingDetailForShop(ctx context.Context, arg GetBookingDetailForShopParams) (GetBookingDetailForShopRow, error)
+	// ---- booking party / status transitions ----
+	GetBookingParties(ctx context.Context, bookingID uuid.UUID) (GetBookingPartiesRow, error)
+	GetBookingScheduleInfo(ctx context.Context, id uuid.UUID) (GetBookingScheduleInfoRow, error)
 	GetCustomerAddressByID(ctx context.Context, arg GetCustomerAddressByIDParams) (GetCustomerAddressByIDRow, error)
 	GetCustomerAddresses(ctx context.Context, userID uuid.UUID) ([]GetCustomerAddressesRow, error)
 	GetLocalAccountByUserID(ctx context.Context, userID uuid.UUID) (AuthAccount, error)
 	GetLocalAccountByUsername(ctx context.Context, username string) (AuthAccount, error)
+	GetMyRegistration(ctx context.Context, ownerID uuid.UUID) (GetMyRegistrationRow, error)
+	GetMyShop(ctx context.Context, ownerID uuid.UUID) (GetMyShopRow, error)
+	GetOwnerAndShopName(ctx context.Context, arg GetOwnerAndShopNameParams) (GetOwnerAndShopNameRow, error)
+	GetOwnerShopState(ctx context.Context, ownerID uuid.UUID) (GetOwnerShopStateRow, error)
+	// GetPendingRescheduleRequestForBooking returns the most recent reschedule
+	// request for a booking only if it is pending or rejected. If the latest
+	// request was approved, no row is returned — preventing a stale rejected
+	// entry from resurfacing after a subsequent approval.
+	GetPendingRescheduleRequestForBooking(ctx context.Context, bookingID uuid.UUID) (GetPendingRescheduleRequestForBookingRow, error)
+	GetRescheduleRequestForRespond(ctx context.Context, id uuid.UUID) (GetRescheduleRequestForRespondRow, error)
 	GetRoleByName(ctx context.Context, name string) (Role, error)
 	GetServiceByID(ctx context.Context, arg GetServiceByIDParams) (GetServiceByIDRow, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (GetSessionByTokenHashRow, error)
+	GetShopCategories(ctx context.Context, shopID uuid.UUID) ([]Category, error)
+	GetShopName(ctx context.Context, id uuid.UUID) (string, error)
+	// ---- availability ----
+	GetShopOperatingHoursForDay(ctx context.Context, arg GetShopOperatingHoursForDayParams) (GetShopOperatingHoursForDayRow, error)
+	GetShopOwnerAndStatusForBooking(ctx context.Context, shopID uuid.UUID) (GetShopOwnerAndStatusForBookingRow, error)
+	GetShopOwnerEmail(ctx context.Context, shopID uuid.UUID) (GetShopOwnerEmailRow, error)
+	// ---- shop/user lookups used only by the booking package ----
+	GetShopOwnerUserID(ctx context.Context, shopID uuid.UUID) (uuid.UUID, error)
+	GetShopProfileByID(ctx context.Context, id uuid.UUID) (GetShopProfileByIDRow, error)
+	GetShopProfileByOwner(ctx context.Context, ownerID uuid.UUID) (GetShopProfileByOwnerRow, error)
+	GetShopRegistrationDetail(ctx context.Context, id uuid.UUID) (GetShopRegistrationDetailRow, error)
+	GetShopServiceMode(ctx context.Context, id uuid.UUID) (string, error)
+	GetTechnicianByID(ctx context.Context, arg GetTechnicianByIDParams) (GetTechnicianByIDRow, error)
+	GetTechnicianTaskDetail(ctx context.Context, arg GetTechnicianTaskDetailParams) (GetTechnicianTaskDetailRow, error)
+	GetTechnicianTaskStatus(ctx context.Context, arg GetTechnicianTaskStatusParams) (string, error)
+	// GetTechnicianUserID is unscoped by shop/active status — used to resolve a
+	// notification recipient for a technician_id already trusted from
+	// booking_assignments (e.g. the previous assignee on a reassignment), who
+	// may since have been deactivated but should still be notified.
+	GetTechnicianUserID(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	GetUnreadNotificationCount(ctx context.Context, userID uuid.UUID) (int64, error)
 	GetUserByEmail(ctx context.Context, email pgtype.Text) (User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
+	GetUserFullName(ctx context.Context, id uuid.UUID) (string, error)
 	GetUserRoles(ctx context.Context, userID uuid.UUID) ([]Role, error)
+	HasRepairReportSummary(ctx context.Context, bookingID uuid.UUID) (bool, error)
+	HasShopByOwnerID(ctx context.Context, ownerID uuid.UUID) (bool, error)
+	InsertBookingAssignment(ctx context.Context, arg InsertBookingAssignmentParams) error
+	InsertBookingImage(ctx context.Context, arg InsertBookingImageParams) error
+	InsertBookingService(ctx context.Context, arg InsertBookingServiceParams) error
+	InsertBookingStatusLog(ctx context.Context, arg InsertBookingStatusLogParams) error
+	InsertInStoreBooking(ctx context.Context, arg InsertInStoreBookingParams) (uuid.UUID, error)
+	InsertInvoiceIfNotExists(ctx context.Context, arg InsertInvoiceIfNotExistsParams) (uuid.UUID, error)
+	InsertInvoiceItemsFromBookingServices(ctx context.Context, arg InsertInvoiceItemsFromBookingServicesParams) error
+	InsertOnSiteBooking(ctx context.Context, arg InsertOnSiteBookingParams) (uuid.UUID, error)
+	// ---- repair report / invoice auto-create ----
+	InsertRepairReportIfNotExists(ctx context.Context, bookingID uuid.UUID) error
+	InsertRescheduleRequest(ctx context.Context, arg InsertRescheduleRequestParams) (InsertRescheduleRequestRow, error)
+	// InsertResolvedRescheduleRequest logs a customer's instant pending-stage
+	// reschedule (RescheduleDirectly) as an already-approved record, for audit
+	// history alongside the formal request/respond flow used post-confirmation.
+	InsertResolvedRescheduleRequest(ctx context.Context, arg InsertResolvedRescheduleRequestParams) error
+	IsInvoiceFinalizedForBooking(ctx context.Context, bookingID uuid.UUID) (bool, error)
+	IsTechnicianActiveByUserID(ctx context.Context, userID uuid.UUID) (bool, error)
+	ListActiveTechnicianSchedulesForDay(ctx context.Context, arg ListActiveTechnicianSchedulesForDayParams) ([]ListActiveTechnicianSchedulesForDayRow, error)
+	ListBookingAssignedTechnicianIDs(ctx context.Context, bookingID uuid.UUID) ([]uuid.UUID, error)
+	ListBookingImages(ctx context.Context, bookingID uuid.UUID) ([]string, error)
+	ListBookingServiceLines(ctx context.Context, bookingID uuid.UUID) ([]ListBookingServiceLinesRow, error)
+	ListBookingStatusLogs(ctx context.Context, bookingID uuid.UUID) ([]ListBookingStatusLogsRow, error)
 	ListCategories(ctx context.Context) ([]Category, error)
+	// ---- list bookings ----
+	ListCustomerBookings(ctx context.Context, arg ListCustomerBookingsParams) ([]ListCustomerBookingsRow, error)
 	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
+	// ---- services ----
+	ListServicesByIDsForShop(ctx context.Context, arg ListServicesByIDsForShopParams) ([]ListServicesByIDsForShopRow, error)
+	ListShopBookings(ctx context.Context, arg ListShopBookingsParams) ([]ListShopBookingsRow, error)
+	// exclude_booking_id (pass the zero UUID for none) lets a reschedule flow
+	// exclude that booking's own current assignment from the conflict check.
+	ListShopBusyWindows(ctx context.Context, arg ListShopBusyWindowsParams) ([]ListShopBusyWindowsRow, error)
+	ListShopContacts(ctx context.Context, shopID uuid.UUID) ([]ListShopContactsRow, error)
+	ListShopOperatingHours(ctx context.Context, shopID uuid.UUID) ([]ListShopOperatingHoursRow, error)
+	ListShopRegistrations(ctx context.Context, arg ListShopRegistrationsParams) ([]ListShopRegistrationsRow, error)
 	ListShopServices(ctx context.Context, shopID uuid.UUID) ([]ListShopServicesRow, error)
+	ListShopTechnicianActiveTasks(ctx context.Context, shopID uuid.UUID) ([]ListShopTechnicianActiveTasksRow, error)
+	ListShopTechnicianSchedules(ctx context.Context, shopID uuid.UUID) ([]ListShopTechnicianSchedulesRow, error)
+	ListShopTechnicians(ctx context.Context, shopID uuid.UUID) ([]ListShopTechniciansRow, error)
+	ListTaskAssignedTechnicians(ctx context.Context, bookingID uuid.UUID) ([]ListTaskAssignedTechniciansRow, error)
+	ListTechnicianSchedule(ctx context.Context, technicianID uuid.UUID) ([]ListTechnicianScheduleRow, error)
+	// ---- technician tasks ----
+	ListTechnicianTasks(ctx context.Context, technicianUserID uuid.UUID) ([]ListTechnicianTasksRow, error)
 	MarkAllNotificationsRead(ctx context.Context, userID uuid.UUID) error
 	MarkEmailVerified(ctx context.Context, id uuid.UUID) error
 	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error
+	PatchShopProfile(ctx context.Context, arg PatchShopProfileParams) (uuid.UUID, error)
+	PatchTechnicianUser(ctx context.Context, arg PatchTechnicianUserParams) error
+	PatchUserProfile(ctx context.Context, arg PatchUserProfileParams) error
+	RecalculateInvoiceTotals(ctx context.Context, invoiceID uuid.UUID) error
+	RejectBookingWithReason(ctx context.Context, arg RejectBookingWithReasonParams) error
+	RejectShopRegistration(ctx context.Context, arg RejectShopRegistrationParams) (RejectShopRegistrationRow, error)
+	ResetShopStatusToPending(ctx context.Context, id uuid.UUID) error
+	SetBookingStatus(ctx context.Context, arg SetBookingStatusParams) error
+	// The (SELECT count(*) FROM unset) >= 0 clause is always true and matches
+	// every row, but it forces the main UPDATE to read from the "unset" CTE,
+	// creating a data dependency so Postgres runs it first. Without this,
+	// the two writes are unordered (same snapshot) and can momentarily both
+	// hold is_default = TRUE, tripping idx_customer_addresses_user_default.
 	SetDefaultCustomerAddress(ctx context.Context, arg SetDefaultCustomerAddressParams) error
+	SetShopStatus(ctx context.Context, arg SetShopStatusParams) error
+	ShopHasActiveTechnician(ctx context.Context, shopID uuid.UUID) (bool, error)
+	ShopRegistrationExists(ctx context.Context, id uuid.UUID) (bool, error)
+	UnsetDefaultCustomerAddress(ctx context.Context, arg UnsetDefaultCustomerAddressParams) error
+	UpdateBookingScheduledTime(ctx context.Context, arg UpdateBookingScheduledTimeParams) error
 	UpdateCustomerAddress(ctx context.Context, arg UpdateCustomerAddressParams) (UpdateCustomerAddressRow, error)
 	UpdatePasswordHash(ctx context.Context, arg UpdatePasswordHashParams) error
+	UpdateRescheduleRequestApproved(ctx context.Context, arg UpdateRescheduleRequestApprovedParams) (uuid.UUID, error)
+	UpdateRescheduleRequestRejected(ctx context.Context, arg UpdateRescheduleRequestRejectedParams) (uuid.UUID, error)
 	UpdateService(ctx context.Context, arg UpdateServiceParams) (int64, error)
 	UpdateUserEmail(ctx context.Context, arg UpdateUserEmailParams) (User, error)
 	UpdateUserProfile(ctx context.Context, arg UpdateUserProfileParams) (User, error)

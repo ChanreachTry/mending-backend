@@ -4,20 +4,14 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/gabriel-vasile/mimetype"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/ChanreachTry/mending-backend/internal/auth"
 	"github.com/ChanreachTry/mending-backend/internal/storage"
+	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
-
-var allowedImageTypes = map[string]bool{
-	"image/jpeg": true,
-	"image/png":  true,
-	"image/webp": true,
-}
 
 type Handler struct {
 	svc    Service
@@ -41,7 +35,8 @@ func (h *Handler) getProfile(c *gin.Context) {
 }
 
 func (h *Handler) updateProfile(c *gin.Context) {
-	userID := mustUserID(c)
+	claims := mustClaims(c)
+	userID := claims.UserID
 
 	if err := c.Request.ParseMultipartForm(10 << 20); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -63,35 +58,42 @@ func (h *Handler) updateProfile(c *gin.Context) {
 	if username == "" {
 		username = current.Username
 	}
+
+	// A technician's name and username are owner-assigned identity, kept
+	// consistent with how the shop lists/displays them — only the shop
+	// owner can change those, via PATCH /shop/technicians/:id.
+	if claims.Role == "technician" && (fullName != current.FullName || username != current.Username) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "full_name and username can only be changed by your shop owner"})
+		return
+	}
+
 	phoneNumber := c.PostForm("phone_number")
 	if phoneNumber == "" {
 		phoneNumber = current.PhoneNumber
 	}
 	profileImageURL := current.ProfileImageURL
+	var oldProfileImageURL string
 
 	file, header, err := c.Request.FormFile("profile_image")
 	if err == nil {
 		defer file.Close()
 
-		if header.Size > 5<<20 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "profile image too large, max 5MB"})
-			return
-		}
-		mime, err := mimetype.DetectReader(file)
-		if err != nil || !allowedImageTypes[mime.String()] {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "only jpeg, png, and webp images are allowed"})
+		mimeType, err := validation.ValidateImage(file, header.Size)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
 		if _, err := file.Seek(0, 0); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process image"})
 			return
 		}
-		uploaded, err := h.store.Upload(c.Request.Context(), "profiles", header.Filename, file, header.Size, mime.String())
+		uploaded, err := h.store.Upload(c.Request.Context(), "profiles", header.Filename, file, header.Size, mimeType)
 		if err != nil {
 			h.logger.Error("upload profile image", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to upload profile image"})
 			return
 		}
+		oldProfileImageURL = current.ProfileImageURL
 		profileImageURL = uploaded
 	}
 
@@ -111,6 +113,13 @@ func (h *Handler) updateProfile(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update profile"})
 		return
 	}
+
+	if oldProfileImageURL != "" {
+		if err := h.store.DeleteByURL(c.Request.Context(), oldProfileImageURL); err != nil {
+			h.logger.Warn("failed to delete replaced profile image", zap.String("url", oldProfileImageURL), zap.Error(err))
+		}
+	}
+
 	c.JSON(http.StatusOK, profileResponse(p))
 }
 
@@ -137,12 +146,37 @@ func (h *Handler) requestEmailChange(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		default:
 			h.logger.Error("request email change", zap.Error(err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update email"})
+		}
+		return
+	}
+
+	p, err := h.svc.GetProfile(c.Request.Context(), userID)
+	if err != nil {
+		h.logger.Error("get profile", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get profile"})
+		return
+	}
+	c.JSON(http.StatusOK, profileResponse(p))
+}
+
+func (h *Handler) resendEmailVerification(c *gin.Context) {
+	userID := mustUserID(c)
+
+	if err := h.svc.ResendEmailVerification(c.Request.Context(), userID); err != nil {
+		switch {
+		case errors.Is(err, ErrNoEmailOnFile):
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		case errors.Is(err, ErrEmailAlreadyVerified):
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		default:
+			h.logger.Error("resend email verification", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to send verification email"})
 		}
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "verification email sent to " + body.NewEmail})
+	c.JSON(http.StatusOK, gin.H{"message": "verification email sent"})
 }
 
 func (h *Handler) verifyEmail(c *gin.Context) {
@@ -170,7 +204,7 @@ func (h *Handler) changePassword(c *gin.Context) {
 
 	var body struct {
 		CurrentPassword string `json:"current_password" binding:"required"`
-		NewPassword     string `json:"new_password" binding:"required,min=8"`
+		NewPassword     string `json:"new_password" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -183,11 +217,14 @@ func (h *Handler) changePassword(c *gin.Context) {
 		NewPassword:     body.NewPassword,
 	})
 	if err != nil {
+		var ve *validation.ValidationError
 		switch {
 		case errors.Is(err, ErrInvalidPassword):
 			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		case errors.Is(err, ErrNoLocalAccount):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		case errors.As(err, &ve):
+			c.JSON(http.StatusBadRequest, gin.H{"error": ve.Message})
 		default:
 			h.logger.Error("change password", zap.Error(err))
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to change password"})
@@ -198,8 +235,6 @@ func (h *Handler) changePassword(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// ---------- address handlers ----------
-
 func (h *Handler) createAddress(c *gin.Context) {
 	userID := mustUserID(c)
 
@@ -208,6 +243,7 @@ func (h *Handler) createAddress(c *gin.Context) {
 		AddressLine string  `json:"address_line" binding:"required"`
 		Longitude   float64 `json:"longitude"    binding:"required"`
 		Latitude    float64 `json:"latitude"     binding:"required"`
+		IsDefault   bool    `json:"is_default"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -220,6 +256,7 @@ func (h *Handler) createAddress(c *gin.Context) {
 		AddressLine: body.AddressLine,
 		Longitude:   body.Longitude,
 		Latitude:    body.Latitude,
+		IsDefault:   body.IsDefault,
 	})
 	if err != nil {
 		h.logger.Error("create address", zap.Error(err))
@@ -292,6 +329,7 @@ func (h *Handler) updateAddress(c *gin.Context) {
 		AddressLine string  `json:"address_line"`
 		Longitude   float64 `json:"longitude"`
 		Latitude    float64 `json:"latitude"`
+		IsDefault   *bool   `json:"is_default"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -318,6 +356,7 @@ func (h *Handler) updateAddress(c *gin.Context) {
 		AddressLine: body.AddressLine,
 		Longitude:   body.Longitude,
 		Latitude:    body.Latitude,
+		IsDefault:   body.IsDefault,
 	})
 	if err != nil {
 		if errors.Is(err, ErrAddressNotFound) {
@@ -373,12 +412,16 @@ func (h *Handler) deleteAddress(c *gin.Context) {
 
 // ---------- helpers ----------
 
-func mustUserID(c *gin.Context) uuid.UUID {
+func mustClaims(c *gin.Context) *auth.Claims {
 	v, ok := c.Get("claims")
 	if !ok {
-		panic("BUG: mustUserID called without requireAuth middleware")
+		panic("BUG: mustClaims called without requireAuth middleware")
 	}
-	return v.(*auth.Claims).UserID
+	return v.(*auth.Claims)
+}
+
+func mustUserID(c *gin.Context) uuid.UUID {
+	return mustClaims(c).UserID
 }
 
 func profileResponse(p *Profile) gin.H {

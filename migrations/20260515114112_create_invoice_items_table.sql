@@ -11,7 +11,7 @@ CREATE TABLE invoice_items (
 
   CONSTRAINT fk_invoice_items_invoice FOREIGN KEY (invoice_id) REFERENCES invoices(id) ON DELETE CASCADE,
   CONSTRAINT ck_invoice_items_quantity CHECK (quantity > 0),
-  CONSTRAINT ck_invoice_items_unit_price CHECK (unit_price >= 0),
+  CONSTRAINT ck_invoice_items_unit_price CHECK (unit_price >= -1),
   CONSTRAINT ck_invoice_items_sort_order CHECK (sort_order >= 1)
 );
 

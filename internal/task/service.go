@@ -15,8 +15,8 @@ type Service interface {
 	GetMyTask(ctx context.Context, userID, bookingID uuid.UUID) (*TaskDetail, error)
 	UpdateTaskStatus(ctx context.Context, userID, bookingID uuid.UUID, newStatus, note string) error
 	GetRepairReport(ctx context.Context, userID, bookingID uuid.UUID) (*RepairReport, error)
-	AddReportImage(ctx context.Context, userID, bookingID, bookingServiceID uuid.UUID, imageURL string) (*ReportImage, error)
-	UpdateRepairSummary(ctx context.Context, userID, bookingID uuid.UUID, summary string) (*RepairReport, error)
+	SubmitRepairReport(ctx context.Context, userID, bookingID uuid.UUID, summary string, imageURLsByService map[uuid.UUID][]string) error
+	AddNote(ctx context.Context, userID, bookingID uuid.UUID, note string) (*StatusLog, error)
 }
 
 type service struct {
@@ -76,34 +76,54 @@ func (s *service) GetRepairReport(ctx context.Context, userID, bookingID uuid.UU
 	return s.repo.GetRepairReport(ctx, bookingID, techID)
 }
 
-func (s *service) AddReportImage(ctx context.Context, userID, bookingID, bookingServiceID uuid.UUID, imageURL string) (*ReportImage, error) {
+func (s *service) AddNote(ctx context.Context, userID, bookingID uuid.UUID, note string) (*StatusLog, error) {
 	techID, err := s.resolveTechnician(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	img, err := s.repo.AddReportImage(ctx, bookingID, bookingServiceID, techID, imageURL)
+	sl, err := s.repo.AddNote(ctx, bookingID, techID, note)
 	if err != nil {
 		return nil, err
 	}
-	s.logger.Info("report image added",
-		zap.String("booking_id", bookingID.String()),
-		zap.String("service_id", bookingServiceID.String()),
-	)
-	return img, nil
+
+	customerID, _, perr := s.repo.GetCustomerIDAndCode(ctx, bookingID)
+	if perr != nil {
+		s.logger.Error("failed to fetch booking customer for note notification", zap.Error(perr))
+		return sl, nil
+	}
+	techName, _ := s.repo.GetTechnicianName(ctx, techID)
+	if techName == "" {
+		techName = "Technician"
+	}
+	s.notify(customerID, notification.Event{
+		ID:       bookingID.String(),
+		Type:     "booking_note_added",
+		Title:    "New Message From Technician",
+		Body:     fmt.Sprintf("%s: %s", techName, note),
+		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
+	})
+	return sl, nil
 }
 
-func (s *service) UpdateRepairSummary(ctx context.Context, userID, bookingID uuid.UUID, summary string) (*RepairReport, error) {
+func (s *service) notify(userID uuid.UUID, event notification.Event) {
+	if err := s.repo.CreateNotification(context.Background(), userID, event.Type, event.Title, event.Body, event.Metadata); err != nil {
+		s.logger.Error("failed to persist note notification",
+			zap.String("user_id", userID.String()),
+			zap.String("type", event.Type),
+			zap.Error(err),
+		)
+	}
+	go s.hub.Publish(userID, event)
+}
+
+func (s *service) SubmitRepairReport(ctx context.Context, userID, bookingID uuid.UUID, summary string, imageURLsByService map[uuid.UUID][]string) error {
 	techID, err := s.resolveTechnician(ctx, userID)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	rr, err := s.repo.UpdateRepairSummary(ctx, bookingID, techID, summary)
-	if err != nil {
-		return nil, err
+	if err := s.repo.SubmitRepairReport(ctx, bookingID, techID, summary, imageURLsByService); err != nil {
+		return err
 	}
-	s.logger.Info("repair summary updated",
-		zap.String("booking_id", bookingID.String()),
-		zap.String("report_id", fmt.Sprintf("%s", rr.ID)),
-	)
-	return rr, nil
+	s.logger.Info("repair report submitted", zap.String("booking_id", bookingID.String()))
+	return nil
 }

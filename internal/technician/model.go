@@ -15,10 +15,6 @@ var (
 	ErrEmailTaken         = errors.New("email already registered")
 )
 
-type ValidationError struct{ Msg string }
-
-func (e *ValidationError) Error() string { return e.Msg }
-
 // TechnicianInfo is returned in list and detail responses.
 type TechnicianInfo struct {
 	ID              uuid.UUID       `json:"id"`
@@ -29,8 +25,20 @@ type TechnicianInfo struct {
 	PhoneNumber     string          `json:"phone_number,omitempty"`
 	ProfileImageURL string          `json:"profile_image_url,omitempty"`
 	IsActive        bool            `json:"is_active"`
+	IsBusy          bool            `json:"is_busy"`
 	Schedule        []ScheduleEntry `json:"schedule,omitempty"`
+	AssignedTasks   []TaskWindow    `json:"assigned_tasks,omitempty"`
 	CreatedAt       time.Time       `json:"created_at"`
+}
+
+// TaskWindow is one active (non-terminal) booking assignment for a
+// technician, used by the shop-owner UI to warn about scheduling conflicts
+// when assigning/reassigning a technician to a different booking.
+type TaskWindow struct {
+	BookingID              uuid.UUID `json:"id"`
+	Status                 string    `json:"status"`
+	ScheduledTime          time.Time `json:"scheduled_time"`
+	TotalEstimatedDuration int       `json:"total_estimated_duration"`
 }
 
 // ScheduleEntry is one weekly availability slot for a technician.

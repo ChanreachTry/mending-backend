@@ -56,6 +56,7 @@ type CreateAddressInput struct {
 	AddressLine string
 	Longitude   float64
 	Latitude    float64
+	IsDefault   bool
 }
 
 type UpdateAddressInput struct {
@@ -65,4 +66,5 @@ type UpdateAddressInput struct {
 	AddressLine string
 	Longitude   float64
 	Latitude    float64
+	IsDefault   *bool
 }

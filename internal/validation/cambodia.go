@@ -1,14 +1,13 @@
 package validation
 
 import (
-	"errors"
 	"regexp"
 	"strings"
 )
 
 var (
-	ErrInvalidPhoneNumber    = errors.New("phone_number must be a valid Cambodian number, e.g. 012 345 678 or +855 12 345 678")
-	ErrCoordinatesOutOfRange = errors.New("coordinates must be valid latitude/longitude values within Cambodia")
+	ErrInvalidPhoneNumber    = &ValidationError{Message: "phone number must be a valid Cambodian number, starting with +855 or 0, followed by 8 or 9 digits"}
+	ErrCoordinatesOutOfRange = &ValidationError{Message: "location must be within Cambodia"}
 )
 
 var cambodiaPhonePattern = regexp.MustCompile(`^(?:\+855|0)([1-9]\d{7,8})$`)

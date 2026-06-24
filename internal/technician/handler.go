@@ -1,6 +1,8 @@
 package technician
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -9,69 +11,56 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/ChanreachTry/mending-backend/internal/auth"
+	"github.com/ChanreachTry/mending-backend/internal/storage"
+	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
 
 type Handler struct {
 	svc    Service
+	store  storage.Storage
 	logger *zap.Logger
 }
 
-func NewHandler(svc Service, logger *zap.Logger) *Handler {
-	return &Handler{svc: svc, logger: logger}
+func NewHandler(svc Service, store storage.Storage, logger *zap.Logger) *Handler {
+	return &Handler{svc: svc, store: store, logger: logger}
 }
 
-// createTechnician handles POST /shop/technicians.
 func (h *Handler) createTechnician(c *gin.Context) {
 	claims := mustClaims(c)
 
+	if err := c.Request.ParseMultipartForm(10 << 20); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	var body struct {
-		FullName        string `json:"full_name"`
-		Username        string `json:"username"`
-		Email           string `json:"email"`
-		Password        string `json:"password"`
-		PhoneNumber     string `json:"phone_number"`
-		ProfileImageURL string `json:"profile_image_url"`
-		Schedule        []struct {
+		FullName    string `json:"full_name"`
+		Username    string `json:"username"`
+		Email       string `json:"email"`
+		Password    string `json:"password"`
+		PhoneNumber string `json:"phone_number"`
+		Schedule    []struct {
 			DayOfWeek int16  `json:"day_of_week"`
 			IsOff     bool   `json:"is_off"`
 			StartTime string `json:"start_time"`
 			EndTime   string `json:"end_time"`
 		} `json:"schedule"`
 	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	if body.FullName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "full_name is required"})
-		return
-	}
-	if body.Username == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "username is required"})
-		return
-	}
-	if body.PhoneNumber == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "phone_number is required"})
-		return
-	}
-	if body.ProfileImageURL == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "profile_image_url is required"})
-		return
-	}
-	if len(body.Password) < 8 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "password must be at least 8 characters"})
-		return
-	}
-
-	seen := make(map[int16]bool)
-	schedule := make([]ScheduleInput, 0, len(body.Schedule))
-	for _, s := range body.Schedule {
-		if seen[s.DayOfWeek] {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "duplicate day_of_week in schedule"})
+	if raw := c.PostForm("technician"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "technician: " + err.Error()})
 			return
 		}
-		seen[s.DayOfWeek] = true
+	}
+
+	profileImageURL, code, msg := h.uploadImage(c, "profile_image", "profiles")
+	if code != 0 {
+		c.JSON(code, gin.H{"error": msg})
+		return
+	}
+
+	schedule := make([]ScheduleInput, 0, len(body.Schedule))
+	for _, s := range body.Schedule {
 		schedule = append(schedule, ScheduleInput{
 			DayOfWeek: s.DayOfWeek,
 			IsOff:     s.IsOff,
@@ -86,13 +75,18 @@ func (h *Handler) createTechnician(c *gin.Context) {
 		Email:           body.Email,
 		Password:        body.Password,
 		PhoneNumber:     body.PhoneNumber,
-		ProfileImageURL: body.ProfileImageURL,
+		ProfileImageURL: profileImageURL,
 		Schedule:        schedule,
 	}
 
 	info, err := h.svc.CreateTechnician(c.Request.Context(), claims.UserID, input)
 	if err != nil {
+		h.deleteUploadedImages(c.Request.Context(), profileImageURL)
+
+		var ve *validation.ValidationError
 		switch {
+		case errors.As(err, &ve):
+			c.JSON(http.StatusBadRequest, gin.H{"error": ve.Message})
 		case errors.Is(err, ErrShopNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": "no shop found"})
 		case errors.Is(err, ErrShopNotApproved):
@@ -111,7 +105,6 @@ func (h *Handler) createTechnician(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"technician": info})
 }
 
-// listTechnicians handles GET /shop/technicians.
 func (h *Handler) listTechnicians(c *gin.Context) {
 	claims := mustClaims(c)
 
@@ -132,7 +125,6 @@ func (h *Handler) listTechnicians(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"technicians": items})
 }
 
-// getTechnician handles GET /shop/technicians/:id.
 func (h *Handler) getTechnician(c *gin.Context) {
 	claims := mustClaims(c)
 
@@ -161,7 +153,6 @@ func (h *Handler) getTechnician(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"technician": info})
 }
 
-// updateTechnician handles PATCH /shop/technicians/:id.
 func (h *Handler) updateTechnician(c *gin.Context) {
 	claims := mustClaims(c)
 
@@ -171,39 +162,41 @@ func (h *Handler) updateTechnician(c *gin.Context) {
 		return
 	}
 
+	if err := c.Request.ParseMultipartForm(10 << 20); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	var body struct {
-		FullName        *string `json:"full_name"`
-		Username        *string `json:"username"`
-		Email           *string `json:"email"`
-		PhoneNumber     *string `json:"phone_number"`
-		ProfileImageURL *string `json:"profile_image_url"`
-		Password        *string `json:"password"`
-		Schedule        *[]struct {
+		FullName    *string `json:"full_name"`
+		Username    *string `json:"username"`
+		Email       *string `json:"email"`
+		PhoneNumber *string `json:"phone_number"`
+		Password    *string `json:"password"`
+		Schedule    *[]struct {
 			DayOfWeek int16  `json:"day_of_week"`
 			IsOff     bool   `json:"is_off"`
 			StartTime string `json:"start_time"`
 			EndTime   string `json:"end_time"`
 		} `json:"schedule"`
 	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+	if raw := c.PostForm("technician"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "technician: " + err.Error()})
+			return
+		}
 	}
-	if body.Password != nil && len(*body.Password) < 8 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "password must be at least 8 characters"})
+
+	profileImageURL, code, msg := h.uploadImage(c, "profile_image", "profiles")
+	if code != 0 {
+		c.JSON(code, gin.H{"error": msg})
 		return
 	}
 
 	var schedule *[]ScheduleInput
 	if body.Schedule != nil {
-		seen := make(map[int16]bool)
 		entries := make([]ScheduleInput, 0, len(*body.Schedule))
 		for _, s := range *body.Schedule {
-			if seen[s.DayOfWeek] {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "duplicate day_of_week in schedule"})
-				return
-			}
-			seen[s.DayOfWeek] = true
 			entries = append(entries, ScheduleInput{
 				DayOfWeek: s.DayOfWeek,
 				IsOff:     s.IsOff,
@@ -215,20 +208,24 @@ func (h *Handler) updateTechnician(c *gin.Context) {
 	}
 
 	input := PatchTechnicianInput{
-		FullName:        body.FullName,
-		Username:        body.Username,
-		Email:           body.Email,
-		PhoneNumber:     body.PhoneNumber,
-		ProfileImageURL: body.ProfileImageURL,
-		Password:        body.Password,
-		Schedule:        schedule,
+		FullName:    body.FullName,
+		Username:    body.Username,
+		Email:       body.Email,
+		PhoneNumber: body.PhoneNumber,
+		Password:    body.Password,
+		Schedule:    schedule,
+	}
+	if profileImageURL != "" {
+		input.ProfileImageURL = &profileImageURL
 	}
 
-	var ve *ValidationError
+	var ve *validation.ValidationError
 	if err := h.svc.UpdateTechnician(c.Request.Context(), claims.UserID, techID, input); err != nil {
+		h.deleteUploadedImages(c.Request.Context(), profileImageURL)
+
 		switch {
 		case errors.As(err, &ve):
-			c.JSON(http.StatusBadRequest, gin.H{"error": ve.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"error": ve.Message})
 		case errors.Is(err, ErrShopNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": "no shop found"})
 		case errors.Is(err, ErrShopNotApproved):
@@ -254,7 +251,6 @@ func (h *Handler) updateTechnician(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"technician": info})
 }
 
-// deleteTechnician handles DELETE /shop/technicians/:id.
 func (h *Handler) deleteTechnician(c *gin.Context) {
 	claims := mustClaims(c)
 
@@ -280,6 +276,42 @@ func (h *Handler) deleteTechnician(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "technician removed"})
+}
+
+func (h *Handler) uploadImage(c *gin.Context, field, folder string) (string, int, string) {
+	file, header, err := c.Request.FormFile(field)
+	if err != nil {
+		return "", 0, ""
+	}
+	defer file.Close() //nolint:errcheck
+
+	mimeType, err := validation.ValidateImage(file, header.Size)
+	if err != nil {
+		return "", http.StatusBadRequest, field + ": " + err.Error()
+	}
+
+	if _, err := file.Seek(0, 0); err != nil {
+		h.logger.Error("file seek failed", zap.String("field", field), zap.Error(err))
+		return "", http.StatusInternalServerError, "failed to process " + field
+	}
+
+	url, err := h.store.Upload(c.Request.Context(), folder, header.Filename, file, header.Size, mimeType)
+	if err != nil {
+		h.logger.Error("image upload failed", zap.String("field", field), zap.Error(err))
+		return "", http.StatusInternalServerError, "failed to upload " + field
+	}
+	return url, 0, ""
+}
+
+func (h *Handler) deleteUploadedImages(ctx context.Context, urls ...string) {
+	for _, url := range urls {
+		if url == "" {
+			continue
+		}
+		if err := h.store.DeleteByURL(ctx, url); err != nil {
+			h.logger.Warn("failed to delete orphaned image", zap.String("url", url), zap.Error(err))
+		}
+	}
 }
 
 func mustClaims(c *gin.Context) *auth.Claims {

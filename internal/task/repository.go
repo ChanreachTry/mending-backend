@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
 )
 
 type Repository interface {
@@ -18,8 +20,11 @@ type Repository interface {
 	GetTaskDetail(ctx context.Context, bookingID, technicianID uuid.UUID) (*TaskDetail, error)
 	UpdateTaskStatus(ctx context.Context, bookingID, technicianID uuid.UUID, newStatus, note string) error
 	GetRepairReport(ctx context.Context, bookingID, technicianID uuid.UUID) (*RepairReport, error)
-	AddReportImage(ctx context.Context, bookingID, bookingServiceID uuid.UUID, technicianID uuid.UUID, imageURL string) (*ReportImage, error)
-	UpdateRepairSummary(ctx context.Context, bookingID, technicianID uuid.UUID, summary string) (*RepairReport, error)
+	SubmitRepairReport(ctx context.Context, bookingID, technicianID uuid.UUID, summary string, imageURLsByService map[uuid.UUID][]string) error
+	AddNote(ctx context.Context, bookingID, technicianID uuid.UUID, note string) (*StatusLog, error)
+	GetCustomerIDAndCode(ctx context.Context, bookingID uuid.UUID) (customerID uuid.UUID, code string, err error)
+	GetTechnicianName(ctx context.Context, technicianID uuid.UUID) (string, error)
+	CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error
 }
 
 type repository struct {
@@ -249,7 +254,7 @@ func (r *repository) fetchRepairReport(ctx context.Context, bookingID uuid.UUID)
 		FROM repair_report_images rri
 		JOIN booking_services bs ON bs.id = rri.booking_service_id
 		WHERE rri.repair_report_id = $1
-		ORDER BY rri.uploaded_at ASC
+		ORDER BY rri.uploaded_at ASC, rri.id ASC
 	`, rr.ID)
 	if err != nil {
 		return nil, fmt.Errorf("query report images: %w", err)
@@ -275,14 +280,12 @@ func (r *repository) fetchRepairReport(ctx context.Context, bookingID uuid.UUID)
 func (r *repository) UpdateTaskStatus(ctx context.Context, bookingID, technicianID uuid.UUID, newStatus, note string) error {
 	// Fetch current booking status, type, and repair summary in one query.
 	var currentStatus, bookingType string
-	var repairSummary pgtype.Text
 	err := r.pool.QueryRow(ctx, `
-		SELECT b.status::text, b.type::text, rr.summary
+		SELECT b.status::text, b.type::text
 		FROM bookings b
 		JOIN booking_assignments ba ON ba.booking_id = b.id
-		LEFT JOIN repair_reports rr ON rr.booking_id = b.id
 		WHERE b.id = $1 AND ba.technician_id = $2
-	`, bookingID, technicianID).Scan(&currentStatus, &bookingType, &repairSummary)
+	`, bookingID, technicianID).Scan(&currentStatus, &bookingType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrTaskNotFound
 	}
@@ -297,11 +300,6 @@ func (r *repository) UpdateTaskStatus(ctx context.Context, bookingID, technician
 	expected, ok := transitions[currentStatus]
 	if !ok || expected != newStatus {
 		return ErrInvalidTransition
-	}
-
-	// Completing requires a non-empty repair report summary.
-	if newStatus == "completed" && (!repairSummary.Valid || strings.TrimSpace(repairSummary.String) == "") {
-		return ErrReportSummaryRequired
 	}
 
 	tx, err := r.pool.Begin(ctx)
@@ -377,7 +375,7 @@ func (r *repository) autoCreateInvoice(ctx context.Context, tx pgx.Tx, bookingID
 		WITH new_sub AS (
 			SELECT COALESCE(SUM(unit_price * quantity), 0) AS sub
 			FROM   invoice_items
-			WHERE  invoice_id = $1 AND NOT is_cancelled
+			WHERE  invoice_id = $1
 		)
 		UPDATE invoices SET
 			subtotal   = new_sub.sub,
@@ -412,125 +410,177 @@ func (r *repository) GetRepairReport(ctx context.Context, bookingID, technicianI
 	return rr, nil
 }
 
-// AddReportImage adds a completion image for a booking_service (max 2 per service).
-func (r *repository) AddReportImage(ctx context.Context, bookingID, bookingServiceID uuid.UUID, technicianID uuid.UUID, imageURL string) (*ReportImage, error) {
+// SubmitRepairReport sets the summary (if non-empty) and adds completion
+// images grouped by booking_service (max maxCompletionImagesPerServiceUnit
+// per quantity unit, not per service row), all in one transaction — the
+// technician submits the whole report atomically rather than uploading each
+// image as a separate request.
+func (r *repository) SubmitRepairReport(ctx context.Context, bookingID, technicianID uuid.UUID, summary string, imageURLsByService map[uuid.UUID][]string) error {
 	// Verify assignment.
 	var exists bool
 	if err := r.pool.QueryRow(ctx,
 		"SELECT EXISTS(SELECT 1 FROM booking_assignments WHERE booking_id = $1 AND technician_id = $2)",
 		bookingID, technicianID,
 	).Scan(&exists); err != nil {
-		return nil, fmt.Errorf("verify assignment: %w", err)
+		return fmt.Errorf("verify assignment: %w", err)
 	}
 	if !exists {
-		return nil, ErrTaskNotFound
+		return ErrTaskNotFound
 	}
 
-	// Verify the service belongs to this booking.
-	var svcExists bool
-	if err := r.pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM booking_services WHERE id = $1 AND booking_id = $2)",
-		bookingServiceID, bookingID,
-	).Scan(&svcExists); err != nil {
-		return nil, fmt.Errorf("verify service: %w", err)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
 	}
-	if !svcExists {
-		return nil, ErrServiceNotInBooking
-	}
+	defer tx.Rollback(ctx) //nolint:errcheck
 
-	// Get repair_report_id.
 	var reportID uuid.UUID
-	if err := r.pool.QueryRow(ctx,
-		"SELECT id FROM repair_reports WHERE booking_id = $1",
-		bookingID,
-	).Scan(&reportID); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT id FROM repair_reports WHERE booking_id = $1", bookingID).Scan(&reportID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrReportNotFound
+			return ErrReportNotFound
 		}
-		return nil, fmt.Errorf("get repair report: %w", err)
+		return fmt.Errorf("get repair report: %w", err)
 	}
 
-	// Enforce max 2 images per (repair_report_id, booking_service_id).
-	var count int
-	if err := r.pool.QueryRow(ctx,
-		"SELECT COUNT(*) FROM repair_report_images WHERE repair_report_id = $1 AND booking_service_id = $2",
-		reportID, bookingServiceID,
-	).Scan(&count); err != nil {
-		return nil, fmt.Errorf("count images: %w", err)
-	}
-	if count >= 2 {
-		return nil, ErrImageLimitReached
+	if summary != "" {
+		if _, err := tx.Exec(ctx,
+			"UPDATE repair_reports SET summary = $2, updated_at = NOW() WHERE id = $1",
+			reportID, summary,
+		); err != nil {
+			return fmt.Errorf("update summary: %w", err)
+		}
 	}
 
-	var img ReportImage
-	var svcName string
-	if err := r.pool.QueryRow(ctx, `
-		INSERT INTO repair_report_images (repair_report_id, booking_service_id, image_url)
-		VALUES ($1, $2, $3)
-		RETURNING id, booking_service_id, uploaded_at
-	`, reportID, bookingServiceID, imageURL).Scan(&img.ID, &img.BookingServiceID, &img.UploadedAt); err != nil {
-		return nil, fmt.Errorf("insert report image: %w", err)
+	for serviceID, urls := range imageURLsByService {
+		if len(urls) == 0 {
+			continue
+		}
+
+		var quantity int
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(
+				(SELECT ii.quantity
+				 FROM invoices inv
+				 JOIN invoice_items ii ON ii.invoice_id = inv.id AND ii.name = bs.service_name
+				 WHERE inv.booking_id = bs.booking_id
+				 ORDER BY ii.quantity DESC
+				 LIMIT 1),
+				bs.quantity
+			)
+			FROM booking_services bs
+			WHERE bs.id = $1 AND bs.booking_id = $2
+		`, serviceID, bookingID).Scan(&quantity); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrServiceNotInBooking
+			}
+			return fmt.Errorf("verify service: %w", err)
+		}
+
+		var count int
+		if err := tx.QueryRow(ctx,
+			"SELECT COUNT(*) FROM repair_report_images WHERE repair_report_id = $1 AND booking_service_id = $2",
+			reportID, serviceID,
+		).Scan(&count); err != nil {
+			return fmt.Errorf("count images: %w", err)
+		}
+		maxImages := quantity * maxCompletionImagesPerServiceUnit
+		if count+len(urls) > maxImages {
+			return fmt.Errorf("maximum %d completion images already uploaded for this service (%d per quantity unit): %w",
+				maxImages, maxCompletionImagesPerServiceUnit, ErrImageLimitReached)
+		}
+
+		for _, url := range urls {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO repair_report_images (repair_report_id, booking_service_id, image_url)
+				VALUES ($1, $2, $3)
+			`, reportID, serviceID, url); err != nil {
+				return fmt.Errorf("insert report image: %w", err)
+			}
+		}
 	}
-	img.ImageURL = imageURL
-	_ = r.pool.QueryRow(ctx,
-		"SELECT service_name FROM booking_services WHERE id = $1", bookingServiceID,
-	).Scan(&svcName)
-	img.ServiceName = svcName
-	return &img, nil
+
+	return tx.Commit(ctx)
 }
 
-// UpdateRepairSummary sets the summary on the repair report.
-func (r *repository) UpdateRepairSummary(ctx context.Context, bookingID, technicianID uuid.UUID, summary string) (*RepairReport, error) {
-	// Verify assignment.
-	var exists bool
-	if err := r.pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM booking_assignments WHERE booking_id = $1 AND technician_id = $2)",
-		bookingID, technicianID,
-	).Scan(&exists); err != nil {
-		return nil, fmt.Errorf("verify assignment: %w", err)
-	}
-	if !exists {
+// AddNote inserts a note into booking_status_logs under the current booking status
+// without changing the status itself.
+func (r *repository) AddNote(ctx context.Context, bookingID, technicianID uuid.UUID, note string) (*StatusLog, error) {
+	var currentStatus string
+	err := r.pool.QueryRow(ctx, `
+		SELECT b.status::text
+		FROM bookings b
+		JOIN booking_assignments ba ON ba.booking_id = b.id
+		WHERE b.id = $1 AND ba.technician_id = $2
+	`, bookingID, technicianID).Scan(&currentStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrTaskNotFound
 	}
-
-	var rr RepairReport
-	var scannedSummary pgtype.Text
-	if err := r.pool.QueryRow(ctx, `
-		UPDATE repair_reports
-		SET summary = $2, updated_at = NOW()
-		WHERE booking_id = $1
-		RETURNING id, booking_id, summary, created_at, updated_at
-	`, bookingID, summary).Scan(
-		&rr.ID, &rr.BookingID, &scannedSummary, &rr.CreatedAt, &rr.UpdatedAt,
-	); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrReportNotFound
-		}
-		return nil, fmt.Errorf("update summary: %w", err)
-	}
-	if scannedSummary.Valid {
-		rr.Summary = &scannedSummary.String
-	}
-
-	images, err := r.pool.Query(ctx, `
-		SELECT rri.id, rri.booking_service_id, bs.service_name, rri.image_url, rri.uploaded_at
-		FROM repair_report_images rri
-		JOIN booking_services bs ON bs.id = rri.booking_service_id
-		WHERE rri.repair_report_id = $1
-		ORDER BY rri.uploaded_at ASC
-	`, rr.ID)
 	if err != nil {
-		return nil, fmt.Errorf("query images: %w", err)
+		return nil, fmt.Errorf("verify assignment: %w", err)
 	}
-	defer images.Close()
 
-	rr.Images = []ReportImage{}
-	for images.Next() {
-		var img ReportImage
-		if err := images.Scan(&img.ID, &img.BookingServiceID, &img.ServiceName, &img.ImageURL, &img.UploadedAt); err != nil {
-			return nil, fmt.Errorf("scan image: %w", err)
-		}
-		rr.Images = append(rr.Images, img)
+	var sl StatusLog
+	var scannedNote pgtype.Text
+	if err := r.pool.QueryRow(ctx,
+		`INSERT INTO booking_status_logs (booking_id, status, note)
+		 VALUES ($1, $2::booking_status, $3)
+		 RETURNING id, status::text, note, created_at`,
+		bookingID, currentStatus, note,
+	).Scan(&sl.ID, &sl.Status, &scannedNote, &sl.CreatedAt); err != nil {
+		return nil, fmt.Errorf("insert note: %w", err)
 	}
-	return &rr, images.Err()
+	if scannedNote.Valid {
+		sl.Note = &scannedNote.String
+	}
+	return &sl, nil
+}
+
+// GetTechnicianName returns the full name of the user linked to a technician record.
+func (r *repository) GetTechnicianName(ctx context.Context, technicianID uuid.UUID) (string, error) {
+	var name string
+	err := r.pool.QueryRow(ctx,
+		`SELECT u.full_name FROM users u JOIN technicians t ON t.user_id = u.id WHERE t.id = $1`,
+		technicianID,
+	).Scan(&name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrTaskNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("get technician name: %w", err)
+	}
+	return name, nil
+}
+
+// GetCustomerIDAndCode fetches the customer and code for a booking, used to
+// notify the customer when a technician adds a note.
+func (r *repository) GetCustomerIDAndCode(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, string, error) {
+	var customerID uuid.UUID
+	var code string
+	err := r.pool.QueryRow(ctx,
+		`SELECT customer_id, code FROM bookings WHERE id = $1`,
+		bookingID,
+	).Scan(&customerID, &code)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, "", ErrTaskNotFound
+	}
+	if err != nil {
+		return uuid.Nil, "", fmt.Errorf("get booking customer: %w", err)
+	}
+	return customerID, code, nil
+}
+
+// CreateNotification persists a notification row for the notifications page
+// / unread count. Paired with notification.Hub.Publish for the live SSE push.
+func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error {
+	_, err := sqlc.New(r.pool).CreateNotification(ctx, sqlc.CreateNotificationParams{
+		UserID:   userID,
+		Type:     notifType,
+		Title:    title,
+		Body:     body,
+		Metadata: metadata,
+	})
+	if err != nil {
+		return fmt.Errorf("create notification: %w", err)
+	}
+	return nil
 }

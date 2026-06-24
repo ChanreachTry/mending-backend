@@ -38,8 +38,10 @@ func (h *Handler) getInvoice(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"invoice": inv})
 }
 
-// addItem handles POST /bookings/:id/invoice/items
-func (h *Handler) addItem(c *gin.Context) {
+// replaceItems handles PUT /bookings/:id/invoice/items. Shop owners submit
+// the full draft (items + prices + discount); technicians submit items only
+// (no price, no discount) and the service preserves/sets prices server-side.
+func (h *Handler) replaceItems(c *gin.Context) {
 	claims := mustClaims(c)
 
 	bookingID, err := uuid.Parse(c.Param("id"))
@@ -48,88 +50,28 @@ func (h *Handler) addItem(c *gin.Context) {
 		return
 	}
 
-	var body AddItemInput
+	if claims.Role == "technician" {
+		var body TechnicianReplaceItemsInput
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		inv, err := h.svc.ReplaceItemsAsTechnician(c.Request.Context(), claims.UserID, bookingID, body.Items)
+		if err != nil {
+			h.handleErr(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"invoice": inv})
+		return
+	}
+
+	var body ReplaceItemsInput
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	it, err := h.svc.AddItem(c.Request.Context(), claims.UserID, bookingID, body)
-	if err != nil {
-		h.handleErr(c, err)
-		return
-	}
-	c.JSON(http.StatusCreated, gin.H{"item": it})
-}
-
-// editItem handles PATCH /bookings/:id/invoice/items/:item_id
-func (h *Handler) editItem(c *gin.Context) {
-	claims := mustClaims(c)
-
-	bookingID, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid booking id"})
-		return
-	}
-	itemID, err := uuid.Parse(c.Param("item_id"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid item id"})
-		return
-	}
-
-	var body EditItemInput
-	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	it, err := h.svc.EditItem(c.Request.Context(), claims.UserID, bookingID, itemID, body)
-	if err != nil {
-		h.handleErr(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"item": it})
-}
-
-// cancelItem handles DELETE /bookings/:id/invoice/items/:item_id
-func (h *Handler) cancelItem(c *gin.Context) {
-	claims := mustClaims(c)
-
-	bookingID, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid booking id"})
-		return
-	}
-	itemID, err := uuid.Parse(c.Param("item_id"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid item id"})
-		return
-	}
-
-	if err := h.svc.RemoveItem(c.Request.Context(), claims.UserID, bookingID, itemID); err != nil {
-		h.handleErr(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"message": "item removed from invoice"})
-}
-
-// updateDiscount handles PATCH /bookings/:id/invoice/discount
-func (h *Handler) updateDiscount(c *gin.Context) {
-	claims := mustClaims(c)
-
-	bookingID, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid booking id"})
-		return
-	}
-
-	var body UpdateDiscountInput
-	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	inv, err := h.svc.UpdateDiscount(c.Request.Context(), claims.UserID, bookingID, body.Discount)
+	inv, err := h.svc.ReplaceItems(c.Request.Context(), claims.UserID, bookingID, body.Items, body.Discount)
 	if err != nil {
 		h.handleErr(c, err)
 		return
@@ -161,13 +103,15 @@ func (h *Handler) handleErr(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, ErrInvoiceNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-	case errors.Is(err, ErrItemNotFound):
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrForbidden):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrFinalized):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrNotCompleted):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrNotEditableByTechnician):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrUnpricedItems):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	default:
 		h.logger.Error("invoice operation failed", zap.Error(err))

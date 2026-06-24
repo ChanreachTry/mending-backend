@@ -4,39 +4,52 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
 )
 
 type Repository interface {
-	GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date time.Time, durationMins int) ([]time.Time, error)
+	GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date time.Time, durationMins int, excludeBookingID uuid.UUID, minLeadMinutes int, localNowMinutes int, slotIntervalMins int) ([]time.Time, error)
 	GetServicesForShop(ctx context.Context, shopID uuid.UUID, serviceIDs []uuid.UUID) ([]shopService, error)
 	CreateBooking(ctx context.Context, input CreateBookingInput, services []shopService) (*BookingDetail, uuid.UUID, error)
 	GetBookingAsCustomer(ctx context.Context, bookingID, customerID uuid.UUID) (*BookingDetail, error)
 	GetBookingAsOwner(ctx context.Context, bookingID, shopID uuid.UUID) (*BookingDetail, error)
+	GetBookingDetailByID(ctx context.Context, bookingID uuid.UUID) (*BookingDetail, error)
 	ListCustomerBookings(ctx context.Context, customerID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error)
 	ListShopBookings(ctx context.Context, shopID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error)
+	IsTechnicianUserActive(ctx context.Context, technicianUserID uuid.UUID) (bool, error)
+	ListTechnicianTasks(ctx context.Context, technicianUserID uuid.UUID) ([]TechnicianTaskInfo, error)
+	GetTechnicianTask(ctx context.Context, taskID, technicianUserID uuid.UUID) (*TechnicianTaskDetail, error)
+	AdvanceTechnicianTaskStatus(ctx context.Context, taskID, technicianUserID uuid.UUID, newStatus BookingStatus) error
 	GetOwnerShopID(ctx context.Context, ownerID uuid.UUID) (shopID uuid.UUID, status string, hasShop bool, err error)
 	GetShopOwnerUserID(ctx context.Context, shopID uuid.UUID) (uuid.UUID, error)
+	GetShopOwnerAndStatus(ctx context.Context, shopID uuid.UUID) (ownerID uuid.UUID, status string, err error)
+	ShopHasActiveTechnician(ctx context.Context, shopID uuid.UUID) (bool, error)
+	GetOwnerEmailByShopID(ctx context.Context, shopID uuid.UUID) (email, fullName string, err error)
+	GetUserEmail(ctx context.Context, userID uuid.UUID) (email, fullName string, err error)
+	CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error
 	ConfirmBooking(ctx context.Context, bookingID, shopID uuid.UUID) (customerID uuid.UUID, err error)
 	RejectBooking(ctx context.Context, bookingID, shopID uuid.UUID, reason string) (customerID uuid.UUID, err error)
 	CancelBookingAsCustomer(ctx context.Context, bookingID, customerID uuid.UUID, reason string) (ownerUserID uuid.UUID, err error)
 	CancelBookingAsOwner(ctx context.Context, bookingID, shopID uuid.UUID, reason string) (customerID uuid.UUID, err error)
-	AssignTechnician(ctx context.Context, bookingID, shopID, techID uuid.UUID) (*BookingDetail, error)
-	RescheduleDirectly(ctx context.Context, bookingID, customerID uuid.UUID, newTime time.Time) error
-	CreateRescheduleRequest(ctx context.Context, bookingID, requesterID, responderID uuid.UUID, proposedTime time.Time, reason string) (*RescheduleInfo, error)
+	AssignTechnician(ctx context.Context, bookingID, shopID uuid.UUID, technicianIDs []uuid.UUID) (detail *BookingDetail, addedTechnicianUserIDs, removedTechnicianUserIDs []uuid.UUID, isReassign bool, err error)
+	RescheduleDirectly(ctx context.Context, bookingID, customerID uuid.UUID, newTime time.Time) (ownerUserID uuid.UUID, err error)
+	CreateRescheduleRequest(ctx context.Context, bookingID, requesterID, responderID uuid.UUID, proposedTime time.Time, reason string, isOwnerRequester bool) (*RescheduleInfo, error)
 	GetRescheduleRequestForRespond(ctx context.Context, requestID, responderID uuid.UUID) (bookingID uuid.UUID, requesterID uuid.UUID, proposedTime time.Time, status string, err error)
 	ApproveRescheduleRequest(ctx context.Context, requestID, responderID, bookingID uuid.UUID, proposedTime time.Time) (requesterID uuid.UUID, err error)
 	RejectRescheduleRequest(ctx context.Context, requestID, responderID uuid.UUID, reason string) (requesterID uuid.UUID, err error)
+	GetCustomerRepairReport(ctx context.Context, bookingID, customerID uuid.UUID) (*BookingRepairReport, error)
+	GetShopRepairReport(ctx context.Context, bookingID, shopID uuid.UUID) (*BookingRepairReport, error)
+	GetInvoiceForEmail(ctx context.Context, bookingID uuid.UUID) (*emailInvoice, error)
+	GetAssignedTechnicianUserIDs(ctx context.Context, bookingID uuid.UUID) ([]uuid.UUID, error)
 }
 
-// shopService is an internal struct holding service data fetched from the DB
-// for snapshotting into booking_services.
 type shopService struct {
 	id                uuid.UUID
 	name              string
@@ -44,13 +57,15 @@ type shopService struct {
 	minPrice          string
 	maxPrice          *string
 	serviceType       string
+	serviceMode       string
 	estimatedDuration int
 }
 
-// rowQuerier is satisfied by both *pgxpool.Pool and pgx.Tx.
-type rowQuerier interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
+// maxPendingBookingsPerShop caps how many unconfirmed (pending) booking
+// requests one customer may have open at a single shop at once, to stop
+// spammed/duplicate requests piling up while still allowing legitimate
+// multi-item bookings (e.g. two different devices booked separately).
+const maxPendingBookingsPerShop = 3
 
 type repository struct {
 	pool *pgxpool.Pool
@@ -62,24 +77,19 @@ func NewRepository(pool *pgxpool.Pool) Repository {
 
 // GetOwnerShopID resolves the shopID and approval status for a shop owner.
 func (r *repository) GetOwnerShopID(ctx context.Context, ownerID uuid.UUID) (uuid.UUID, string, bool, error) {
-	var shopID uuid.UUID
-	var status string
-	err := r.pool.QueryRow(ctx,
-		"SELECT id, status::text FROM shops WHERE owner_id = $1", ownerID,
-	).Scan(&shopID, &status)
+	row, err := sqlc.New(r.pool).GetOwnerShopState(ctx, ownerID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, "", false, nil
 	}
 	if err != nil {
 		return uuid.Nil, "", false, fmt.Errorf("get owner shop: %w", err)
 	}
-	return shopID, status, true, nil
+	return row.ID, row.Status, true, nil
 }
 
 // GetShopOwnerUserID returns the owner's user ID for a given shop ID.
 func (r *repository) GetShopOwnerUserID(ctx context.Context, shopID uuid.UUID) (uuid.UUID, error) {
-	var ownerID uuid.UUID
-	err := r.pool.QueryRow(ctx, "SELECT owner_id FROM shops WHERE id = $1", shopID).Scan(&ownerID)
+	ownerID, err := sqlc.New(r.pool).GetShopOwnerUserID(ctx, shopID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, ErrShopNotFound
 	}
@@ -89,22 +99,84 @@ func (r *repository) GetShopOwnerUserID(ctx context.Context, shopID uuid.UUID) (
 	return ownerID, nil
 }
 
+// GetShopOwnerAndStatus returns the owner's user ID and approval status for a shop.
+func (r *repository) GetShopOwnerAndStatus(ctx context.Context, shopID uuid.UUID) (uuid.UUID, string, error) {
+	row, err := sqlc.New(r.pool).GetShopOwnerAndStatusForBooking(ctx, shopID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, "", ErrShopNotFound
+	}
+	if err != nil {
+		return uuid.Nil, "", fmt.Errorf("get shop owner and status: %w", err)
+	}
+	return row.OwnerID, row.Status, nil
+}
+
+// ShopHasActiveTechnician reports whether a shop has at least one active technician.
+func (r *repository) ShopHasActiveTechnician(ctx context.Context, shopID uuid.UUID) (bool, error) {
+	has, err := sqlc.New(r.pool).ShopHasActiveTechnician(ctx, shopID)
+	if err != nil {
+		return false, fmt.Errorf("check shop technicians: %w", err)
+	}
+	return has, nil
+}
+
+func (r *repository) GetOwnerEmailByShopID(ctx context.Context, shopID uuid.UUID) (string, string, error) {
+	row, err := sqlc.New(r.pool).GetShopOwnerEmail(ctx, shopID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrShopNotFound
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("get owner email: %w", err)
+	}
+	return row.Email, row.FullName, nil
+}
+
+// GetUserEmail fetches a user's email and full name by user ID.
+func (r *repository) GetUserEmail(ctx context.Context, userID uuid.UUID) (string, string, error) {
+	user, err := sqlc.New(r.pool).GetUserByID(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrBookingNotFound
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("get user email: %w", err)
+	}
+	return user.Email.String, user.FullName, nil
+}
+
+// CreateNotification persists a notification row for in-app/notifications-page
+// history. Paired with Hub.Publish (live SSE push) in service.notify — this
+// is the durable half, that one is the live half; a booking action is
+// considered notified once both have run.
+func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error {
+	_, err := sqlc.New(r.pool).CreateNotification(ctx, sqlc.CreateNotificationParams{
+		UserID:   userID,
+		Type:     notifType,
+		Title:    title,
+		Body:     body,
+		Metadata: metadata,
+	})
+	if err != nil {
+		return fmt.Errorf("create notification: %w", err)
+	}
+	return nil
+}
+
 // GetAvailableSlots returns 30-minute time slots where at least one technician
 // is available for the given duration on the requested date (UTC).
-func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date time.Time, durationMins int) ([]time.Time, error) {
-	dow := int(date.Weekday()) // 0=Sun … 6=Sat — matches DB constraint
+// excludeBookingID (pass uuid.Nil for none) excludes that booking's own
+// current technician assignment from the busy-window check, so rescheduling
+// a booking doesn't show its own existing slot as unavailable. minLeadMinutes
+// overrides the default 20-minute lead time (pass 0 for the default) — used
+// by reschedule flows, which require a stricter 1-4 hour minimum lead.
+func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date time.Time, durationMins int, excludeBookingID uuid.UUID, minLeadMinutes int, localNowMinutes int, slotIntervalMins int) ([]time.Time, error) {
+	q := sqlc.New(r.pool)
+	dow := int16(date.Weekday()) // 0=Sun … 6=Sat — matches DB constraint
 
 	// 1. Shop operating hours for this day.
-	var openTime, closeTime pgtype.Time
-	var isClosed bool
-	err := r.pool.QueryRow(ctx, `
-		SELECT COALESCE(open_time, '00:00'::time),
-		       COALESCE(close_time, '00:00'::time),
-		       is_closed
-		FROM shop_operating_hours
-		WHERE shop_id = $1 AND day_of_week = $2
-	`, shopID, dow).Scan(&openTime, &closeTime, &isClosed)
-	if errors.Is(err, pgx.ErrNoRows) || isClosed {
+	hours, err := q.GetShopOperatingHoursForDay(ctx, sqlc.GetShopOperatingHoursForDayParams{
+		ShopID: shopID, DayOfWeek: dow,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || hours.IsClosed {
 		return nil, nil // shop closed or no hours configured
 	}
 	if err != nil {
@@ -112,39 +184,11 @@ func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, da
 	}
 
 	// 2. Active technician schedules for this shop on this day.
-	type techSched struct {
-		id       uuid.UUID
-		startMin int
-		endMin   int
-	}
-	rows, err := r.pool.Query(ctx, `
-		SELECT t.id, ts.start_time, ts.end_time
-		FROM technicians t
-		JOIN technician_schedules ts ON ts.technician_id = t.id
-		WHERE t.shop_id = $1
-		  AND t.is_active = true
-		  AND ts.day_of_week = $2
-		  AND ts.is_off = false
-		ORDER BY t.id
-	`, shopID, dow)
+	schedules, err := q.ListActiveTechnicianSchedulesForDay(ctx, sqlc.ListActiveTechnicianSchedulesForDayParams{
+		ShopID: shopID, DayOfWeek: dow,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("get technician schedules: %w", err)
-	}
-	defer rows.Close()
-
-	var schedules []techSched
-	for rows.Next() {
-		var s techSched
-		var start, end pgtype.Time
-		if err := rows.Scan(&s.id, &start, &end); err != nil {
-			return nil, fmt.Errorf("scan tech schedule: %w", err)
-		}
-		s.startMin = int(start.Microseconds / 1_000_000 / 60)
-		s.endMin = int(end.Microseconds / 1_000_000 / 60)
-		schedules = append(schedules, s)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate tech schedules: %w", err)
 	}
 	if len(schedules) == 0 {
 		return nil, nil // no active technicians with schedules on this day
@@ -159,42 +203,44 @@ func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, da
 		from   time.Time
 		to     time.Time
 	}
-	rows2, err := r.pool.Query(ctx, `
-		SELECT ba.technician_id,
-		       b.scheduled_time,
-		       b.scheduled_time + (b.total_estimated_duration * INTERVAL '1 minute')
-		FROM booking_assignments ba
-		JOIN bookings b ON b.id = ba.booking_id
-		JOIN technicians t ON t.id = ba.technician_id
-		WHERE t.shop_id = $1
-		  AND b.status IN ('confirmed', 'assigned', 'on_the_way', 'arrived', 'checking', 'repairing')
-		  AND b.scheduled_time < $3
-		  AND b.scheduled_time + (b.total_estimated_duration * INTERVAL '1 minute') > $2
-	`, shopID, dateStart, dateEnd)
+	busyRows, err := q.ListShopBusyWindows(ctx, sqlc.ListShopBusyWindowsParams{
+		ShopID: shopID, DateEnd: dateEnd, DateStart: dateStart, ExcludeBookingID: excludeBookingID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("get busy windows: %w", err)
 	}
-	defer rows2.Close()
-
 	busyByTech := make(map[uuid.UUID][]busyWindow)
-	for rows2.Next() {
-		var bw busyWindow
-		if err := rows2.Scan(&bw.techID, &bw.from, &bw.to); err != nil {
-			return nil, fmt.Errorf("scan busy window: %w", err)
-		}
-		busyByTech[bw.techID] = append(busyByTech[bw.techID], bw)
-	}
-	if err := rows2.Err(); err != nil {
-		return nil, fmt.Errorf("iterate busy windows: %w", err)
+	for _, bw := range busyRows {
+		busyByTech[bw.TechnicianID] = append(busyByTech[bw.TechnicianID], busyWindow{
+			techID: bw.TechnicianID, from: bw.BusyFrom, to: bw.BusyTo,
+		})
 	}
 
 	// 4. Generate 30-min slots and keep only those with at least one free technician.
-	shopOpenMin := int(openTime.Microseconds / 1_000_000 / 60)
-	shopCloseMin := int(closeTime.Microseconds / 1_000_000 / 60)
-	minBookingTime := time.Now().UTC().Add(time.Hour) // must be at least 1h in future
+	shopOpenMin := int(hours.OpenTime.Microseconds / 1_000_000 / 60)
+	shopCloseMin := int(hours.CloseTime.Microseconds / 1_000_000 / 60)
+	leadTime := minBookingLeadTime
+	if minLeadMinutes > 0 {
+		leadTime = time.Duration(minLeadMinutes) * time.Minute
+	}
+	var minBookingTime time.Time
+	if localNowMinutes >= 0 {
+		// Client provided its local wall-clock time as minutes-from-midnight.
+		// Slots are generated in the same "local-hours-as-UTC-offset" frame,
+		// so we compare against dateStart + (localNow + lead) rather than
+		// time.Now().UTC(), which would be in a different timezone frame.
+		minBookingTime = dateStart.Add(time.Duration(localNowMinutes)*time.Minute + leadTime)
+	} else {
+		minBookingTime = time.Now().UTC().Add(leadTime)
+	}
+
+	interval := slotIntervalMins
+	if interval < 1 {
+		interval = 15
+	}
 
 	var slots []time.Time
-	for slotMin := shopOpenMin; slotMin+durationMins <= shopCloseMin; slotMin += 30 {
+	for slotMin := shopOpenMin; slotMin <= shopCloseMin; slotMin += interval {
 		slotStart := dateStart.Add(time.Duration(slotMin) * time.Minute)
 		slotEnd := slotStart.Add(time.Duration(durationMins) * time.Minute)
 
@@ -203,11 +249,13 @@ func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, da
 		}
 
 		for _, ts := range schedules {
-			if slotMin < ts.startMin || slotMin+durationMins > ts.endMin {
-				continue // technician's hours don't cover the full slot
+			startMin := int(ts.StartTime.Microseconds / 1_000_000 / 60)
+			endMin := int(ts.EndTime.Microseconds / 1_000_000 / 60)
+			if slotMin < startMin || slotMin > endMin {
+				continue // slot start is outside technician's scheduled hours
 			}
 			busy := false
-			for _, bw := range busyByTech[ts.id] {
+			for _, bw := range busyByTech[ts.TechnicianID] {
 				if slotStart.Before(bw.to) && slotEnd.After(bw.from) {
 					busy = true
 					break
@@ -223,35 +271,22 @@ func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, da
 }
 
 // checkSlotAvailable returns true if at least one active technician at shopID
-// is free for the given scheduled_time and duration.
-func (r *repository) checkSlotAvailable(ctx context.Context, shopID uuid.UUID, scheduledTime time.Time, durationMins int) (bool, error) {
-	return r.checkSlotAvailableQ(ctx, r.pool, shopID, scheduledTime, durationMins)
+// is free for the given scheduled_time and duration. excludeBookingID lets a
+// reschedule flow exclude that booking's own current assignment from the
+// conflict check (pass uuid.Nil when no exclusion needed).
+func (r *repository) checkSlotAvailable(ctx context.Context, shopID uuid.UUID, scheduledTime time.Time, durationMins int, excludeBookingID uuid.UUID) (bool, error) {
+	return r.checkSlotAvailableQ(ctx, sqlc.New(r.pool), shopID, scheduledTime, durationMins, excludeBookingID)
 }
 
-func (r *repository) checkSlotAvailableQ(ctx context.Context, q rowQuerier, shopID uuid.UUID, scheduledTime time.Time, durationMins int) (bool, error) {
-	var available bool
-	err := q.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1
-			FROM technicians t
-			JOIN technician_schedules ts ON ts.technician_id = t.id
-			WHERE t.shop_id = $1
-			  AND t.is_active = true
-			  AND ts.day_of_week = EXTRACT(DOW FROM $2::timestamptz)::smallint
-			  AND ts.start_time <= $2::time
-			  AND ts.end_time >= ($2 + ($3 * INTERVAL '1 minute'))::time
-			  AND NOT EXISTS (
-				SELECT 1
-				FROM booking_assignments ba
-				JOIN bookings b ON b.id = ba.booking_id
-				WHERE ba.technician_id = t.id
-				  AND b.shop_id = $1
-				  AND b.status IN ('confirmed', 'assigned', 'on_the_way', 'arrived', 'checking', 'repairing')
-				  AND b.scheduled_time < $2 + ($3 * INTERVAL '1 minute')
-				  AND b.scheduled_time + (b.total_estimated_duration * INTERVAL '1 minute') > $2
-			  )
-		)
-	`, shopID, scheduledTime, durationMins).Scan(&available)
+func (r *repository) checkSlotAvailableQ(ctx context.Context, q *sqlc.Queries, shopID uuid.UUID, scheduledTime time.Time, durationMins int, excludeBookingID uuid.UUID) (bool, error) {
+	endTime := scheduledTime.Add(time.Duration(durationMins) * time.Minute)
+	available, err := q.CheckShopSlotAvailable(ctx, sqlc.CheckShopSlotAvailableParams{
+		ShopID:           shopID,
+		ScheduledTime:    scheduledTime,
+		EndTimeOfDay:     endTime,
+		ExcludeBookingID: excludeBookingID,
+		EndTime:          endTime,
+	})
 	if err != nil {
 		return false, fmt.Errorf("check slot available: %w", err)
 	}
@@ -261,30 +296,15 @@ func (r *repository) checkSlotAvailableQ(ctx context.Context, q rowQuerier, shop
 // checkTechnicianAvailableQ checks if a specific technician is free at
 // scheduledTime for durationMins, excluding the given bookingID from conflict
 // checks (pass uuid.Nil when no exclusion needed).
-func (r *repository) checkTechnicianAvailableQ(ctx context.Context, q rowQuerier, techID uuid.UUID, scheduledTime time.Time, durationMins int, excludeBookingID uuid.UUID) (bool, error) {
-	var available bool
-	err := q.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1
-			FROM technicians t
-			JOIN technician_schedules ts ON ts.technician_id = t.id
-			WHERE t.id = $1
-			  AND t.is_active = true
-			  AND ts.day_of_week = EXTRACT(DOW FROM $2::timestamptz)::smallint
-			  AND ts.start_time <= $2::time
-			  AND ts.end_time >= ($2 + ($3 * INTERVAL '1 minute'))::time
-			  AND NOT EXISTS (
-				SELECT 1
-				FROM booking_assignments ba
-				JOIN bookings b ON b.id = ba.booking_id
-				WHERE ba.technician_id = t.id
-				  AND b.id != $4
-				  AND b.status IN ('confirmed', 'assigned', 'on_the_way', 'arrived', 'checking', 'repairing')
-				  AND b.scheduled_time < $2 + ($3 * INTERVAL '1 minute')
-				  AND b.scheduled_time + (b.total_estimated_duration * INTERVAL '1 minute') > $2
-			  )
-		)
-	`, techID, scheduledTime, durationMins, excludeBookingID).Scan(&available)
+func (r *repository) checkTechnicianAvailableQ(ctx context.Context, q *sqlc.Queries, techID uuid.UUID, scheduledTime time.Time, durationMins int, excludeBookingID uuid.UUID) (bool, error) {
+	endTime := scheduledTime.Add(time.Duration(durationMins) * time.Minute)
+	available, err := q.CheckTechnicianAvailable(ctx, sqlc.CheckTechnicianAvailableParams{
+		TechnicianID:     techID,
+		ScheduledTime:    scheduledTime,
+		EndTimeOfDay:     endTime,
+		ExcludeBookingID: excludeBookingID,
+		EndTime:          endTime,
+	})
 	if err != nil {
 		return false, fmt.Errorf("check technician available: %w", err)
 	}
@@ -294,32 +314,28 @@ func (r *repository) checkTechnicianAvailableQ(ctx context.Context, q rowQuerier
 // GetServicesForShop fetches and validates that all requested service IDs
 // belong to the shop and are active.
 func (r *repository) GetServicesForShop(ctx context.Context, shopID uuid.UUID, serviceIDs []uuid.UUID) ([]shopService, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT id, name, pricing_mode::text, min_price::text,
-		       max_price::text, service_type::text, estimated_duration
-		FROM services
-		WHERE id = ANY($1) AND shop_id = $2 AND is_active = true
-	`, serviceIDs, shopID)
+	rows, err := sqlc.New(r.pool).ListServicesByIDsForShop(ctx, sqlc.ListServicesByIDsForShopParams{
+		Ids: serviceIDs, ShopID: shopID,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("get services: %w", err)
 	}
-	defer rows.Close()
-
-	var svcs []shopService
-	for rows.Next() {
-		var s shopService
-		var maxPrice pgtype.Text
-		if err := rows.Scan(&s.id, &s.name, &s.pricingMode, &s.minPrice,
-			&maxPrice, &s.serviceType, &s.estimatedDuration); err != nil {
-			return nil, fmt.Errorf("scan service: %w", err)
+	svcs := make([]shopService, 0, len(rows))
+	for _, row := range rows {
+		s := shopService{
+			id:                row.ID,
+			name:              row.Name,
+			pricingMode:       row.PricingMode,
+			minPrice:          row.MinPrice,
+			serviceType:       row.ServiceType,
+			serviceMode:       row.ServiceMode,
+			estimatedDuration: int(row.EstimatedDuration),
 		}
-		if maxPrice.Valid {
-			s.maxPrice = &maxPrice.String
+		if row.MaxPrice != "" {
+			maxPrice := row.MaxPrice
+			s.maxPrice = &maxPrice
 		}
 		svcs = append(svcs, s)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate services: %w", err)
 	}
 	return svcs, nil
 }
@@ -339,8 +355,46 @@ func (r *repository) CreateBooking(ctx context.Context, input CreateBookingInput
 		totalDuration += s.estimatedDuration * si.Quantity
 	}
 
+	code, err := generateCode("BK")
+	if err != nil {
+		return nil, uuid.Nil, err
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, uuid.Nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	qtx := sqlc.New(tx)
+
+	// Serialize concurrent create-booking attempts by this customer at this
+	// shop (regardless of requested time) before doing any other work, so the
+	// duplicate and pending-count checks below are race-free.
+	lockKey := fmt.Sprintf("booking:%s:%s", input.CustomerID, input.ShopID)
+	if err := qtx.AcquireBookingCreationLock(ctx, lockKey); err != nil {
+		return nil, uuid.Nil, fmt.Errorf("acquire booking lock: %w", err)
+	}
+	isDuplicate, err := qtx.CheckDuplicateBookingRequest(ctx, sqlc.CheckDuplicateBookingRequestParams{
+		CustomerID: input.CustomerID, ShopID: input.ShopID, ScheduledTime: input.ScheduledTime,
+	})
+	if err != nil {
+		return nil, uuid.Nil, fmt.Errorf("check duplicate booking: %w", err)
+	}
+	if isDuplicate {
+		return nil, uuid.Nil, ErrDuplicateBookingRequest
+	}
+	pendingCount, err := qtx.CountPendingCustomerBookingsAtShop(ctx, sqlc.CountPendingCustomerBookingsAtShopParams{
+		CustomerID: input.CustomerID, ShopID: input.ShopID,
+	})
+	if err != nil {
+		return nil, uuid.Nil, fmt.Errorf("count pending bookings: %w", err)
+	}
+	if pendingCount >= maxPendingBookingsPerShop {
+		return nil, uuid.Nil, ErrTooManyPendingBookings
+	}
+
 	// Verify slot is still available before inserting.
-	available, err := r.checkSlotAvailable(ctx, input.ShopID, input.ScheduledTime, totalDuration)
+	available, err := r.checkSlotAvailableQ(ctx, qtx, input.ShopID, input.ScheduledTime, totalDuration, uuid.Nil)
 	if err != nil {
 		return nil, uuid.Nil, err
 	}
@@ -349,64 +403,82 @@ func (r *repository) CreateBooking(ctx context.Context, input CreateBookingInput
 	}
 
 	// Fetch shop owner ID for the service-layer notification.
-	var ownerUserID uuid.UUID
-	if err := r.pool.QueryRow(ctx,
-		"SELECT owner_id FROM shops WHERE id = $1", input.ShopID,
-	).Scan(&ownerUserID); err != nil {
+	ownerUserID, err := qtx.GetShopOwnerUserID(ctx, input.ShopID)
+	if err != nil {
 		return nil, uuid.Nil, fmt.Errorf("get shop owner: %w", err)
 	}
 
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return nil, uuid.Nil, fmt.Errorf("begin tx: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-
 	var bookingID uuid.UUID
-	var bookingCode string
-
 	if input.Type == TypeOnSite {
-		err = tx.QueryRow(ctx, `
-			INSERT INTO bookings
-				(customer_id, shop_id, type, scheduled_time, total_estimated_duration,
-				 address_line, location)
-			VALUES ($1, $2, $3::booking_type, $4, $5, $6,
-			        ST_SetSRID(ST_MakePoint($7::float8, $8::float8), 4326))
-			RETURNING id, code
-		`, input.CustomerID, input.ShopID, string(input.Type), input.ScheduledTime,
-			totalDuration, input.AddressLine, input.Longitude, input.Latitude,
-		).Scan(&bookingID, &bookingCode)
+		bookingID, err = qtx.InsertOnSiteBooking(ctx, sqlc.InsertOnSiteBookingParams{
+			Code:                   code,
+			CustomerID:             input.CustomerID,
+			ShopID:                 input.ShopID,
+			Type:                   sqlc.BookingType(input.Type),
+			ScheduledTime:          input.ScheduledTime,
+			TotalEstimatedDuration: int32(totalDuration),
+			AddressLine:            pgtype.Text{String: input.AddressLine, Valid: true},
+			Longitude:              input.Longitude,
+			Latitude:               input.Latitude,
+			PhoneNumber:            input.PhoneNumber,
+			CustomerNote:           input.CustomerNote,
+		})
+		if err != nil {
+			return nil, uuid.Nil, fmt.Errorf("insert booking: %w", err)
+		}
 	} else {
-		err = tx.QueryRow(ctx, `
-			INSERT INTO bookings
-				(customer_id, shop_id, type, scheduled_time, total_estimated_duration)
-			VALUES ($1, $2, $3::booking_type, $4, $5)
-			RETURNING id, code
-		`, input.CustomerID, input.ShopID, string(input.Type), input.ScheduledTime,
-			totalDuration,
-		).Scan(&bookingID, &bookingCode)
-	}
-	if err != nil {
-		return nil, uuid.Nil, fmt.Errorf("insert booking: %w", err)
+		bookingID, err = qtx.InsertInStoreBooking(ctx, sqlc.InsertInStoreBookingParams{
+			Code:                   code,
+			CustomerID:             input.CustomerID,
+			ShopID:                 input.ShopID,
+			Type:                   sqlc.BookingType(input.Type),
+			ScheduledTime:          input.ScheduledTime,
+			TotalEstimatedDuration: int32(totalDuration),
+			PhoneNumber:            input.PhoneNumber,
+			CustomerNote:           input.CustomerNote,
+		})
+		if err != nil {
+			return nil, uuid.Nil, fmt.Errorf("insert booking: %w", err)
+		}
 	}
 
 	for _, si := range input.Services {
 		s := svcMap[si.ServiceID]
-		var maxPriceParam pgtype.Text
+		maxPrice := ""
 		if s.maxPrice != nil {
-			maxPriceParam = pgtype.Text{String: *s.maxPrice, Valid: true}
+			maxPrice = *s.maxPrice
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO booking_services
-				(booking_id, service_id, service_name, pricing_mode, min_price, max_price,
-				 service_type, quantity, estimated_duration, customer_note)
-			VALUES ($1, $2, $3, $4::pricing_mode, $5::numeric, $6::numeric,
-			        $7::service_type, $8, $9, NULLIF($10, ''))
-		`, bookingID, si.ServiceID, s.name, s.pricingMode, s.minPrice, maxPriceParam,
-			s.serviceType, si.Quantity, s.estimatedDuration, si.CustomerNote,
-		); err != nil {
+		if err := qtx.InsertBookingService(ctx, sqlc.InsertBookingServiceParams{
+			BookingID:         bookingID,
+			ServiceID:         pgtype.UUID{Bytes: si.ServiceID, Valid: true},
+			ServiceName:       s.name,
+			PricingMode:       sqlc.PricingMode(s.pricingMode),
+			MinPrice:          s.minPrice,
+			MaxPrice:          maxPrice,
+			ServiceType:       sqlc.ServiceType(s.serviceType),
+			Quantity:          int32(si.Quantity),
+			EstimatedDuration: int32(s.estimatedDuration),
+		}); err != nil {
 			return nil, uuid.Nil, fmt.Errorf("insert booking service: %w", err)
 		}
+	}
+
+	for _, imageURL := range input.ImageURLs {
+		if err := qtx.InsertBookingImage(ctx, sqlc.InsertBookingImageParams{
+			BookingID: bookingID, ImageUrl: imageURL,
+		}); err != nil {
+			return nil, uuid.Nil, fmt.Errorf("insert booking image: %w", err)
+		}
+	}
+
+	if _, err := qtx.CreateNotification(ctx, sqlc.CreateNotificationParams{
+		UserID:   ownerUserID,
+		Type:     "booking_created",
+		Title:    "New Booking Request",
+		Body:     fmt.Sprintf("A new booking (%s) has been requested.", code),
+		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q,"booking_code":%q}`, bookingID, code)),
+	}); err != nil {
+		return nil, uuid.Nil, fmt.Errorf("create notification: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -422,154 +494,249 @@ func (r *repository) CreateBooking(ctx context.Context, input CreateBookingInput
 
 // GetBookingAsCustomer fetches a booking detail, ensuring the caller is the customer.
 func (r *repository) GetBookingAsCustomer(ctx context.Context, bookingID, customerID uuid.UUID) (*BookingDetail, error) {
-	return r.fetchDetail(ctx, "b.customer_id", bookingID, customerID)
-}
-
-// GetBookingAsOwner fetches a booking detail, ensuring the booking belongs to the owner's shop.
-func (r *repository) GetBookingAsOwner(ctx context.Context, bookingID, shopID uuid.UUID) (*BookingDetail, error) {
-	return r.fetchDetail(ctx, "b.shop_id", bookingID, shopID)
-}
-
-func (r *repository) fetchDetail(ctx context.Context, ownerField string, id1, id2 uuid.UUID) (*BookingDetail, error) {
-	query := fmt.Sprintf(`
-		SELECT b.id, b.code, b.shop_id, s.name,
-		       b.customer_id, u.full_name,
-		       b.type::text, b.status::text,
-		       b.scheduled_time, b.total_estimated_duration,
-		       COALESCE(b.address_line, ''),
-		       COALESCE(b.cancellation_reason, ''),
-		       b.created_at, b.updated_at
-		FROM bookings b
-		JOIN shops s ON s.id = b.shop_id
-		JOIN users u ON u.id = b.customer_id
-		WHERE b.id = $1 AND %s = $2
-	`, ownerField)
-
-	var d BookingDetail
-	var bType, bStatus string
-	err := r.pool.QueryRow(ctx, query, id1, id2).Scan(
-		&d.ID, &d.Code, &d.ShopID, &d.ShopName,
-		&d.CustomerID, &d.CustomerName,
-		&bType, &bStatus,
-		&d.ScheduledTime, &d.TotalEstimatedDuration,
-		&d.AddressLine, &d.CancellationReason,
-		&d.CreatedAt, &d.UpdatedAt,
-	)
+	row, err := sqlc.New(r.pool).GetBookingDetailForCustomer(ctx, sqlc.GetBookingDetailForCustomerParams{
+		BookingID: bookingID, CustomerID: customerID,
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrBookingNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get booking: %w", err)
 	}
-	d.Type = BookingType(bType)
-	d.Status = BookingStatus(bStatus)
+	d := &BookingDetail{
+		BookingInfo: BookingInfo{
+			ID:                      row.ID,
+			Code:                    row.Code,
+			ShopID:                  row.ShopID,
+			ShopName:                row.ShopName,
+			ShopProfileImageURL:     row.ShopProfileImageUrl,
+			CustomerID:              row.CustomerID,
+			CustomerName:            row.CustomerName,
+			CustomerProfileImageURL: row.CustomerProfileImageUrl,
+			Type:                    BookingType(row.BType),
+			Status:                  BookingStatus(row.BStatus),
+			ScheduledTime:           row.ScheduledTime,
+			TotalEstimatedDuration:  int(row.TotalEstimatedDuration),
+			CreatedAt:               row.CreatedAt,
+		},
+		AddressLine:        row.AddressLine,
+		Latitude:           row.Latitude,
+		Longitude:          row.Longitude,
+		PhoneNumber:        row.PhoneNumber,
+		CustomerNote:       row.CustomerNote,
+		CancellationReason: row.CancellationReason,
+		RejectionReason:    row.RejectionReason,
+		UpdatedAt:          row.UpdatedAt,
+	}
+	return r.fillBookingDetail(ctx, d)
+}
 
+// GetBookingAsOwner fetches a booking detail, ensuring the booking belongs to the owner's shop.
+func (r *repository) GetBookingAsOwner(ctx context.Context, bookingID, shopID uuid.UUID) (*BookingDetail, error) {
+	row, err := sqlc.New(r.pool).GetBookingDetailForShop(ctx, sqlc.GetBookingDetailForShopParams{
+		BookingID: bookingID, ShopID: shopID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrBookingNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get booking: %w", err)
+	}
+	d := &BookingDetail{
+		BookingInfo: BookingInfo{
+			ID:                      row.ID,
+			Code:                    row.Code,
+			ShopID:                  row.ShopID,
+			ShopName:                row.ShopName,
+			ShopProfileImageURL:     row.ShopProfileImageUrl,
+			CustomerID:              row.CustomerID,
+			CustomerName:            row.CustomerName,
+			CustomerProfileImageURL: row.CustomerProfileImageUrl,
+			Type:                    BookingType(row.BType),
+			Status:                  BookingStatus(row.BStatus),
+			ScheduledTime:           row.ScheduledTime,
+			TotalEstimatedDuration:  int(row.TotalEstimatedDuration),
+			CreatedAt:               row.CreatedAt,
+		},
+		AddressLine:        row.AddressLine,
+		Latitude:           row.Latitude,
+		Longitude:          row.Longitude,
+		PhoneNumber:        row.PhoneNumber,
+		CustomerNote:       row.CustomerNote,
+		CancellationReason: row.CancellationReason,
+		RejectionReason:    row.RejectionReason,
+		UpdatedAt:          row.UpdatedAt,
+	}
+	return r.fillBookingDetail(ctx, d)
+}
+
+// GetBookingDetailByID fetches a booking detail unscoped by caller, for
+// internal use building notification/email content after an action has
+// already been authorized elsewhere. Never call this directly from a
+// handler — use GetBookingAsCustomer/GetBookingAsOwner there instead.
+func (r *repository) GetBookingDetailByID(ctx context.Context, bookingID uuid.UUID) (*BookingDetail, error) {
+	row, err := sqlc.New(r.pool).GetBookingDetailByID(ctx, bookingID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrBookingNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get booking: %w", err)
+	}
+	d := &BookingDetail{
+		BookingInfo: BookingInfo{
+			ID:                      row.ID,
+			Code:                    row.Code,
+			ShopID:                  row.ShopID,
+			ShopName:                row.ShopName,
+			ShopProfileImageURL:     row.ShopProfileImageUrl,
+			CustomerID:              row.CustomerID,
+			CustomerName:            row.CustomerName,
+			CustomerProfileImageURL: row.CustomerProfileImageUrl,
+			Type:                    BookingType(row.BType),
+			Status:                  BookingStatus(row.BStatus),
+			ScheduledTime:           row.ScheduledTime,
+			TotalEstimatedDuration:  int(row.TotalEstimatedDuration),
+			CreatedAt:               row.CreatedAt,
+		},
+		AddressLine:        row.AddressLine,
+		Latitude:           row.Latitude,
+		Longitude:          row.Longitude,
+		PhoneNumber:        row.PhoneNumber,
+		CustomerNote:       row.CustomerNote,
+		CancellationReason: row.CancellationReason,
+		RejectionReason:    row.RejectionReason,
+		UpdatedAt:          row.UpdatedAt,
+	}
+	return r.fillBookingDetail(ctx, d)
+}
+
+func (r *repository) fillBookingDetail(ctx context.Context, d *BookingDetail) (*BookingDetail, error) {
+	var err error
 	d.Services, err = r.fetchServices(ctx, d.ID)
 	if err != nil {
 		return nil, err
 	}
-	d.AssignedTechnician, err = r.fetchAssignedTechnician(ctx, d.ID)
+	d.Images, err = r.fetchImages(ctx, d.ID)
 	if err != nil {
 		return nil, err
 	}
-	return &d, nil
-}
-
-func (r *repository) fetchServices(ctx context.Context, bookingID uuid.UUID) ([]ServiceDetail, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT bs.id, bs.service_id, bs.service_name,
-		       bs.pricing_mode::text, bs.min_price::text, bs.max_price::text,
-		       bs.service_type::text, bs.quantity, bs.estimated_duration,
-		       COALESCE(bs.customer_note, ''), bs.status::text
-		FROM booking_services bs
-		WHERE bs.booking_id = $1
-		ORDER BY bs.added_at
-	`, bookingID)
+	d.AssignedTechnicians, err = r.fetchAssignedTechnicians(ctx, d.ID)
 	if err != nil {
-		return nil, fmt.Errorf("query booking services: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-
-	svcs := []ServiceDetail{}
-	for rows.Next() {
-		var sd ServiceDetail
-		var svcID pgtype.Text
-		var maxPrice pgtype.Text
-		if err := rows.Scan(
-			&sd.ID, &svcID, &sd.ServiceName,
-			&sd.PricingMode, &sd.MinPrice, &maxPrice,
-			&sd.ServiceType, &sd.Quantity, &sd.EstimatedDuration,
-			&sd.CustomerNote, &sd.Status,
-		); err != nil {
-			return nil, fmt.Errorf("scan booking service: %w", err)
-		}
-		if svcID.Valid {
-			id, _ := uuid.Parse(svcID.String)
-			sd.ServiceID = &id
-		}
-		if maxPrice.Valid {
-			s := maxPrice.String
-			sd.MaxPrice = &s
-		}
-		svcs = append(svcs, sd)
+	d.PendingReschedule, err = r.fetchPendingReschedule(ctx, d.ID)
+	if err != nil {
+		return nil, err
 	}
-	return svcs, rows.Err()
+	d.StatusLogs, err = r.fetchStatusLogs(ctx, d.ID)
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
-func (r *repository) fetchAssignedTechnician(ctx context.Context, bookingID uuid.UUID) (*TechnicianBrief, error) {
-	var tb TechnicianBrief
-	var phone pgtype.Text
-	err := r.pool.QueryRow(ctx, `
-		SELECT t.id, u.full_name, u.phone_number
-		FROM booking_assignments ba
-		JOIN technicians t ON t.id = ba.technician_id
-		JOIN users u ON u.id = t.user_id
-		WHERE ba.booking_id = $1
-		ORDER BY ba.assigned_at DESC
-		LIMIT 1
-	`, bookingID).Scan(&tb.ID, &tb.FullName, &phone)
+// fetchStatusLogs returns every status_logs row for a booking, including
+// technician notes ("To Customer" messages) — used by the customer booking
+// detail page's note/chat view.
+func (r *repository) fetchStatusLogs(ctx context.Context, bookingID uuid.UUID) ([]BookingStatusLog, error) {
+	rows, err := sqlc.New(r.pool).ListBookingStatusLogs(ctx, bookingID)
+	if err != nil {
+		return nil, fmt.Errorf("query status logs: %w", err)
+	}
+	logs := make([]BookingStatusLog, 0, len(rows))
+	for _, row := range rows {
+		sl := BookingStatusLog{ID: row.ID, Status: row.Status, CreatedAt: row.CreatedAt}
+		if row.Note.Valid {
+			note := row.Note.String
+			sl.Note = &note
+		}
+		logs = append(logs, sl)
+	}
+	return logs, nil
+}
+
+func (r *repository) fetchPendingReschedule(ctx context.Context, bookingID uuid.UUID) (*RescheduleInfo, error) {
+	row, err := sqlc.New(r.pool).GetPendingRescheduleRequestForBooking(ctx, bookingID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("fetch assigned technician: %w", err)
+		return nil, fmt.Errorf("query pending reschedule: %w", err)
 	}
-	if phone.Valid {
-		tb.Phone = phone.String
+	info := &RescheduleInfo{
+		ID:              row.ID,
+		BookingID:       row.BookingID,
+		RequesterID:     row.RequesterID,
+		RequesterName:   row.RequesterName,
+		ProposedTime:    row.ProposedTime,
+		Reason:          row.Reason,
+		RejectionReason: row.RejectionReason,
+		Status:          row.RrStatus,
+		RequestedAt:     row.RequestedAt,
 	}
-	return &tb, nil
+	if row.ResponderID.Valid {
+		info.ResponderID = uuid.UUID(row.ResponderID.Bytes)
+	}
+	return info, nil
 }
 
-// ListCustomerBookings returns paginated bookings for a customer.
-func (r *repository) ListCustomerBookings(ctx context.Context, customerID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error) {
-	where, args := buildListWhere("b.customer_id", customerID, f)
-	return r.listBookings(ctx, where, args, f)
-}
-
-// ListShopBookings returns paginated bookings for a shop.
-func (r *repository) ListShopBookings(ctx context.Context, shopID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error) {
-	where, args := buildListWhere("b.shop_id", shopID, f)
-	return r.listBookings(ctx, where, args, f)
-}
-
-func buildListWhere(field string, id uuid.UUID, f BookingFilter) (string, []any) {
-	args := []any{id}
-	conds := []string{fmt.Sprintf("%s = $1", field)}
-	if f.Status != "" {
-		args = append(args, f.Status)
-		conds = append(conds, fmt.Sprintf("b.status::text = $%d", len(args)))
+func (r *repository) fetchImages(ctx context.Context, bookingID uuid.UUID) ([]string, error) {
+	images, err := sqlc.New(r.pool).ListBookingImages(ctx, bookingID)
+	if err != nil {
+		return nil, fmt.Errorf("query booking images: %w", err)
 	}
-	return "WHERE " + strings.Join(conds, " AND "), args
+	return images, nil
 }
 
-func (r *repository) listBookings(ctx context.Context, where string, args []any, f BookingFilter) ([]BookingInfo, int64, error) {
-	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM bookings b %s", where)
-	var total int64
-	if err := r.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("count bookings: %w", err)
+func (r *repository) fetchServices(ctx context.Context, bookingID uuid.UUID) ([]ServiceDetail, error) {
+	rows, err := sqlc.New(r.pool).ListBookingServiceLines(ctx, bookingID)
+	if err != nil {
+		return nil, fmt.Errorf("query booking services: %w", err)
 	}
+	svcs := make([]ServiceDetail, 0, len(rows))
+	for _, row := range rows {
+		sd := ServiceDetail{
+			ID:                row.ID,
+			ServiceName:       row.ServiceName,
+			PricingMode:       row.BsPricingMode,
+			MinPrice:          row.BsMinPrice,
+			ServiceType:       row.BsServiceType,
+			Quantity:          int(row.Quantity),
+			EstimatedDuration: int(row.EstimatedDuration),
+			Status:            row.BsStatus,
+		}
+		if row.ServiceID.Valid {
+			id := uuid.UUID(row.ServiceID.Bytes)
+			sd.ServiceID = &id
+		}
+		if row.MaxPrice != "" {
+			maxPrice := row.MaxPrice
+			sd.MaxPrice = &maxPrice
+		}
+		svcs = append(svcs, sd)
+	}
+	return svcs, nil
+}
 
-	pageSize := f.PageSize
+func (r *repository) fetchAssignedTechnicians(ctx context.Context, bookingID uuid.UUID) ([]TechnicianBrief, error) {
+	rows, err := sqlc.New(r.pool).ListTaskAssignedTechnicians(ctx, bookingID)
+	if err != nil {
+		return nil, fmt.Errorf("fetch assigned technicians: %w", err)
+	}
+	techs := make([]TechnicianBrief, 0, len(rows))
+	for _, row := range rows {
+		techs = append(techs, TechnicianBrief{
+			ID:              row.ID,
+			FullName:        row.FullName,
+			Phone:           row.PhoneNumber,
+			ProfileImageURL: row.ProfileImageUrl,
+		})
+	}
+	return techs, nil
+}
+
+func normalizePaging(f BookingFilter) (pageSize, offset int) {
+	pageSize = f.PageSize
 	if pageSize < 1 || pageSize > 50 {
 		pageSize = 20
 	}
@@ -577,63 +744,122 @@ func (r *repository) listBookings(ctx context.Context, where string, args []any,
 	if page < 1 {
 		page = 1
 	}
-	offset := (page - 1) * pageSize
+	offset = (page - 1) * pageSize
+	return pageSize, offset
+}
 
-	offsetIdx := len(args) + 1
-	limitIdx := offsetIdx + 1
-	listArgs := append(args, offset, pageSize)
-
-	query := fmt.Sprintf(`
-		SELECT b.id, b.code, b.shop_id, s.name,
-		       b.customer_id, u.full_name,
-		       b.type::text, b.status::text,
-		       b.scheduled_time, b.total_estimated_duration, b.created_at
-		FROM bookings b
-		JOIN shops s ON s.id = b.shop_id
-		JOIN users u ON u.id = b.customer_id
-		%s
-		ORDER BY b.scheduled_time DESC
-		OFFSET $%d LIMIT $%d
-	`, where, offsetIdx, limitIdx)
-
-	rows, err := r.pool.Query(ctx, query, listArgs...)
+// ListCustomerBookings returns paginated bookings for a customer.
+func (r *repository) ListCustomerBookings(ctx context.Context, customerID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error) {
+	pageSize, offset := normalizePaging(f)
+	rows, err := sqlc.New(r.pool).ListCustomerBookings(ctx, sqlc.ListCustomerBookingsParams{
+		CustomerID: customerID,
+		Status:     f.Status,
+		Search:     f.Search,
+		PageOffset: int32(offset),
+		PageLimit:  int32(pageSize),
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("list bookings: %w", err)
 	}
-	defer rows.Close()
-
-	items := []BookingInfo{}
-	for rows.Next() {
-		var bi BookingInfo
-		var bType, bStatus string
-		if err := rows.Scan(
-			&bi.ID, &bi.Code, &bi.ShopID, &bi.ShopName,
-			&bi.CustomerID, &bi.CustomerName,
-			&bType, &bStatus,
-			&bi.ScheduledTime, &bi.TotalEstimatedDuration, &bi.CreatedAt,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scan booking: %w", err)
-		}
-		bi.Type = BookingType(bType)
-		bi.Status = BookingStatus(bStatus)
-		items = append(items, bi)
+	items := make([]BookingInfo, 0, len(rows))
+	var total int64
+	for _, row := range rows {
+		items = append(items, BookingInfo{
+			ID:                      row.ID,
+			Code:                    row.Code,
+			ShopID:                  row.ShopID,
+			ShopName:                row.ShopName,
+			ShopProfileImageURL:     row.ShopProfileImageUrl,
+			CustomerID:              row.CustomerID,
+			CustomerName:            row.CustomerName,
+			CustomerProfileImageURL: row.CustomerProfileImageUrl,
+			Type:                    BookingType(row.BType),
+			Status:                  BookingStatus(row.BStatus),
+			ScheduledTime:           row.ScheduledTime,
+			TotalEstimatedDuration:  int(row.TotalEstimatedDuration),
+			ServiceNames:            row.ServiceNames,
+			TechnicianNames:         row.TechnicianNames,
+			CreatedAt:               row.CreatedAt,
+			UpdatedAt:               row.UpdatedAt,
+		})
+		total = row.TotalCount
 	}
-	return items, total, rows.Err()
+	return items, total, nil
+}
+
+// ListShopBookings returns paginated bookings for a shop.
+func (r *repository) ListShopBookings(ctx context.Context, shopID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error) {
+	pageSize, offset := normalizePaging(f)
+	rows, err := sqlc.New(r.pool).ListShopBookings(ctx, sqlc.ListShopBookingsParams{
+		ShopID:     shopID,
+		Status:     f.Status,
+		PageOffset: int32(offset),
+		PageLimit:  int32(pageSize),
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("list bookings: %w", err)
+	}
+	items := make([]BookingInfo, 0, len(rows))
+	var total int64
+	for _, row := range rows {
+		info := BookingInfo{
+			ID:                      row.ID,
+			Code:                    row.Code,
+			ShopID:                  row.ShopID,
+			ShopName:                row.ShopName,
+			ShopProfileImageURL:     row.ShopProfileImageUrl,
+			CustomerID:              row.CustomerID,
+			CustomerName:            row.CustomerName,
+			CustomerProfileImageURL: row.CustomerProfileImageUrl,
+			Type:                    BookingType(row.BType),
+			Status:                  BookingStatus(row.BStatus),
+			ScheduledTime:           row.ScheduledTime,
+			TotalEstimatedDuration:  int(row.TotalEstimatedDuration),
+			ServiceNames:            row.ServiceNames,
+			AddressLine:             row.AddressLine,
+			ShopAddressLine:         row.ShopAddressLine,
+			EstimatedMinTotal:       row.EstimatedMinTotal,
+			EstimatedMaxTotal:       row.EstimatedMaxTotal,
+			TechnicianName:          row.TechnicianName,
+			TechnicianNames:         row.TechnicianNames,
+			CreatedAt:               row.CreatedAt,
+			UpdatedAt:               row.UpdatedAt,
+		}
+		if row.InvoiceTotal >= 0 {
+			invoiceTotal := row.InvoiceTotal
+			info.InvoiceTotal = &invoiceTotal
+		}
+		if row.ActualDurationMinutes >= 0 {
+			actualDurationMinutes := int(row.ActualDurationMinutes)
+			info.ActualDurationMinutes = &actualDurationMinutes
+		}
+		items = append(items, info)
+		total = row.TotalCount
+	}
+	return items, total, nil
 }
 
 // getBookingParties fetches the customer, shop, and owner user IDs plus status
 // for a booking. Used internally for permission checks and notifications.
 func (r *repository) getBookingParties(ctx context.Context, bookingID uuid.UUID) (customerID, shopID, ownerUserID uuid.UUID, status, bookingType string, err error) {
-	err = r.pool.QueryRow(ctx, `
-		SELECT b.customer_id, b.shop_id, s.owner_id, b.status::text, b.type::text
-		FROM bookings b
-		JOIN shops s ON s.id = b.shop_id
-		WHERE b.id = $1
-	`, bookingID).Scan(&customerID, &shopID, &ownerUserID, &status, &bookingType)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = ErrBookingNotFound
+	row, qerr := sqlc.New(r.pool).GetBookingParties(ctx, bookingID)
+	if errors.Is(qerr, pgx.ErrNoRows) {
+		return uuid.Nil, uuid.Nil, uuid.Nil, "", "", ErrBookingNotFound
 	}
-	return
+	if qerr != nil {
+		return uuid.Nil, uuid.Nil, uuid.Nil, "", "", fmt.Errorf("get booking parties: %w", qerr)
+	}
+	return row.CustomerID, row.ShopID, row.OwnerUserID, row.BStatus, row.BType, nil
+}
+
+// expirePendingReschedule auto-declines any reschedule request still
+// awaiting a response once the booking has just been rejected or
+// cancelled, so a stale "pending" proposal can't later be approved against
+// a booking that's no longer active. Best-effort: the booking action that
+// triggered this has already succeeded, so a failure here is swallowed
+// rather than surfaced as an API error.
+func (r *repository) expirePendingReschedule(ctx context.Context, bookingID uuid.UUID) {
+	_ = sqlc.New(r.pool).ExpirePendingRescheduleRequests(ctx, bookingID)
 }
 
 // ConfirmBooking transitions a pending booking to confirmed.
@@ -648,11 +874,26 @@ func (r *repository) ConfirmBooking(ctx context.Context, bookingID, shopID uuid.
 	if status != string(StatusPending) {
 		return uuid.Nil, ErrInvalidBookingStatus
 	}
-	if _, err := r.pool.Exec(ctx,
-		"UPDATE bookings SET status = 'confirmed', updated_at = NOW() WHERE id = $1",
-		bookingID,
-	); err != nil {
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	qtx := sqlc.New(tx)
+
+	if err := qtx.SetBookingStatus(ctx, sqlc.SetBookingStatusParams{
+		Status: sqlc.BookingStatus(StatusConfirmed), ID: bookingID,
+	}); err != nil {
 		return uuid.Nil, fmt.Errorf("confirm booking: %w", err)
+	}
+	if err := qtx.InsertBookingStatusLog(ctx, sqlc.InsertBookingStatusLogParams{
+		BookingID: bookingID, Status: sqlc.BookingStatus(StatusConfirmed), Note: "",
+	}); err != nil {
+		return uuid.Nil, fmt.Errorf("log status: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, fmt.Errorf("commit tx: %w", err)
 	}
 	return customerID, nil
 }
@@ -669,54 +910,64 @@ func (r *repository) RejectBooking(ctx context.Context, bookingID, shopID uuid.U
 	if status != string(StatusPending) {
 		return uuid.Nil, ErrInvalidBookingStatus
 	}
-	if _, err := r.pool.Exec(ctx,
-		"UPDATE bookings SET status = 'rejected', cancellation_reason = $2, updated_at = NOW() WHERE id = $1",
-		bookingID, reason,
-	); err != nil {
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	qtx := sqlc.New(tx)
+
+	if err := qtx.RejectBookingWithReason(ctx, sqlc.RejectBookingWithReasonParams{
+		Reason: pgtype.Text{String: reason, Valid: true}, ID: bookingID,
+	}); err != nil {
 		return uuid.Nil, fmt.Errorf("reject booking: %w", err)
 	}
+	if err := qtx.InsertBookingStatusLog(ctx, sqlc.InsertBookingStatusLogParams{
+		BookingID: bookingID, Status: sqlc.BookingStatus(StatusRejected), Note: reason,
+	}); err != nil {
+		return uuid.Nil, fmt.Errorf("log status: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, fmt.Errorf("commit tx: %w", err)
+	}
+
+	r.expirePendingReschedule(ctx, bookingID)
 	return customerID, nil
 }
 
-// CancelBookingAsCustomer cancels a booking by the customer.
-// Allowed when status is pending, confirmed, or assigned (before checking begins).
+// CancelBookingAsCustomer cancels a booking by the customer. Allowed any
+// time up to the same cutoff as a customer reschedule (see
+// customerCancelAllowed), plus the pending stage.
 func (r *repository) CancelBookingAsCustomer(ctx context.Context, bookingID, customerID uuid.UUID, reason string) (uuid.UUID, error) {
-	_, _, ownerUserID, status, _, err := r.getBookingParties(ctx, bookingID)
+	_, _, ownerUserID, status, bookingType, err := r.getBookingParties(ctx, bookingID)
 	if err != nil {
 		return uuid.Nil, err
 	}
 	// Verify the caller is actually the customer for this booking.
-	var actualCustomer uuid.UUID
-	if scanErr := r.pool.QueryRow(ctx,
-		"SELECT customer_id FROM bookings WHERE id = $1", bookingID,
-	).Scan(&actualCustomer); scanErr != nil {
+	actualCustomer, err := sqlc.New(r.pool).GetBookingCustomerID(ctx, bookingID)
+	if err != nil {
 		return uuid.Nil, ErrBookingNotFound
 	}
 	if actualCustomer != customerID {
 		return uuid.Nil, ErrForbidden
 	}
-
-	cancellable := map[string]bool{
-		string(StatusPending):   true,
-		string(StatusConfirmed): true,
-		string(StatusAssigned):  true,
-	}
-	if !cancellable[status] {
+	if !customerCancelAllowed(BookingStatus(status), BookingType(bookingType)) {
 		return uuid.Nil, ErrInvalidBookingStatus
 	}
-
-	if _, err := r.pool.Exec(ctx, `
-		UPDATE bookings
-		SET status = 'cancelled', cancellation_reason = $2, updated_at = NOW()
-		WHERE id = $1
-	`, bookingID, reason); err != nil {
+	if err := sqlc.New(r.pool).CancelBookingWithReason(ctx, sqlc.CancelBookingWithReasonParams{
+		Reason: pgtype.Text{String: reason, Valid: true}, ID: bookingID,
+	}); err != nil {
 		return uuid.Nil, fmt.Errorf("cancel booking: %w", err)
 	}
+	r.expirePendingReschedule(ctx, bookingID)
 	return ownerUserID, nil
 }
 
-// CancelBookingAsOwner cancels a booking by the shop owner.
-// Allowed when status is pending, confirmed, or assigned.
+// CancelBookingAsOwner cancels a booking by the shop owner. Allowed any
+// time up to the same cutoff as an owner reschedule (see
+// ownerCancelAllowed) — i.e. up to and including "checking", not once
+// repair work has begun.
 func (r *repository) CancelBookingAsOwner(ctx context.Context, bookingID, shopID uuid.UUID, reason string) (uuid.UUID, error) {
 	customerID, bShopID, _, status, _, err := r.getBookingParties(ctx, bookingID)
 	if err != nil {
@@ -725,224 +976,530 @@ func (r *repository) CancelBookingAsOwner(ctx context.Context, bookingID, shopID
 	if bShopID != shopID {
 		return uuid.Nil, ErrBookingNotFound
 	}
-	cancellable := map[string]bool{
-		string(StatusPending):   true,
-		string(StatusConfirmed): true,
-		string(StatusAssigned):  true,
-	}
-	if !cancellable[status] {
+	if !ownerCancelAllowed(BookingStatus(status)) {
 		return uuid.Nil, ErrInvalidBookingStatus
 	}
-	if _, err := r.pool.Exec(ctx, `
-		UPDATE bookings
-		SET status = 'cancelled', cancellation_reason = $2, updated_at = NOW()
-		WHERE id = $1
-	`, bookingID, reason); err != nil {
+	if err := sqlc.New(r.pool).CancelBookingWithReason(ctx, sqlc.CancelBookingWithReasonParams{
+		Reason: pgtype.Text{String: reason, Valid: true}, ID: bookingID,
+	}); err != nil {
 		return uuid.Nil, fmt.Errorf("cancel booking: %w", err)
 	}
+	r.expirePendingReschedule(ctx, bookingID)
 	return customerID, nil
 }
 
-// AssignTechnician assigns (or reassigns) a technician to a confirmed or assigned booking.
-func (r *repository) AssignTechnician(ctx context.Context, bookingID, shopID, techID uuid.UUID) (*BookingDetail, error) {
-	customerID, bShopID, _, status, _, err := r.getBookingParties(ctx, bookingID)
+// AssignTechnician sets the full set of technicians assigned to a confirmed
+// or assigned booking, diffing against whoever is currently assigned:
+// technicians newly included are added, technicians previously assigned but
+// no longer included are removed — the caller notifies each side
+// accordingly. isReassign reports whether the booking already had any
+// technician assigned before this call (status was already "assigned"),
+// regardless of which technicians changed — the caller uses it to label the
+// action "assigned" vs "reassigned".
+func (r *repository) AssignTechnician(ctx context.Context, bookingID, shopID uuid.UUID, technicianIDs []uuid.UUID) (detail *BookingDetail, addedTechnicianUserIDs, removedTechnicianUserIDs []uuid.UUID, isReassign bool, err error) {
+	_, bShopID, _, status, _, err := r.getBookingParties(ctx, bookingID)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, false, err
 	}
 	if bShopID != shopID {
-		return nil, ErrBookingNotFound
+		return nil, nil, nil, false, ErrBookingNotFound
 	}
 	if status != string(StatusConfirmed) && status != string(StatusAssigned) {
-		return nil, ErrInvalidBookingStatus
+		return nil, nil, nil, false, ErrInvalidBookingStatus
 	}
-	_ = customerID // used by caller for notification
+	isReassign = status == string(StatusAssigned)
 
-	// Verify technician belongs to this shop and is active.
-	var techExists bool
-	if err := r.pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM technicians WHERE id = $1 AND shop_id = $2 AND is_active = true)",
-		techID, shopID,
-	).Scan(&techExists); err != nil {
-		return nil, fmt.Errorf("verify technician: %w", err)
-	}
-	if !techExists {
-		return nil, ErrTechnicianNotFound
-	}
+	q := sqlc.New(r.pool)
 
-	// Get booking duration and scheduled_time for availability check.
-	var scheduledTime time.Time
-	var totalDuration int
-	if err := r.pool.QueryRow(ctx,
-		"SELECT scheduled_time, total_estimated_duration FROM bookings WHERE id = $1",
-		bookingID,
-	).Scan(&scheduledTime, &totalDuration); err != nil {
-		return nil, fmt.Errorf("get booking times: %w", err)
+	// Verify every technician belongs to this shop and is active, resolving
+	// their user IDs for notifications at the same time.
+	techUserIDs := make(map[uuid.UUID]uuid.UUID, len(technicianIDs))
+	for _, techID := range technicianIDs {
+		userID, verr := q.GetActiveTechnicianUserID(ctx, sqlc.GetActiveTechnicianUserIDParams{
+			ID: techID, ShopID: shopID,
+		})
+		if errors.Is(verr, pgx.ErrNoRows) {
+			return nil, nil, nil, false, ErrTechnicianNotFound
+		}
+		if verr != nil {
+			return nil, nil, nil, false, fmt.Errorf("verify technician: %w", verr)
+		}
+		techUserIDs[techID] = userID
 	}
 
-	available, err := r.checkTechnicianAvailableQ(ctx, r.pool, techID, scheduledTime, totalDuration, bookingID)
-	if err != nil {
-		return nil, err
-	}
-	if !available {
-		return nil, ErrSlotUnavailable
-	}
-
+	// A technician with a conflicting task is still assignable here — the
+	// shop owner is warned about the conflict in the technician picker
+	// (frontend), not blocked at assignment time.
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
+		return nil, nil, nil, false, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	qtx := sqlc.New(tx)
 
-	// Remove any existing assignment (delete + re-insert pattern — no is_current column).
-	if _, err := tx.Exec(ctx,
-		"DELETE FROM booking_assignments WHERE booking_id = $1", bookingID,
-	); err != nil {
-		return nil, fmt.Errorf("clear assignment: %w", err)
+	previousTechIDs, err := qtx.ListBookingAssignedTechnicianIDs(ctx, bookingID)
+	if err != nil {
+		return nil, nil, nil, false, fmt.Errorf("list previous technicians: %w", err)
 	}
-	if _, err := tx.Exec(ctx,
-		"INSERT INTO booking_assignments (booking_id, technician_id) VALUES ($1, $2)",
-		bookingID, techID,
-	); err != nil {
-		return nil, fmt.Errorf("insert assignment: %w", err)
+
+	newSet := make(map[uuid.UUID]bool, len(technicianIDs))
+	for _, id := range technicianIDs {
+		newSet[id] = true
 	}
-	if _, err := tx.Exec(ctx,
-		"UPDATE bookings SET status = 'assigned', updated_at = NOW() WHERE id = $1",
-		bookingID,
-	); err != nil {
-		return nil, fmt.Errorf("set assigned status: %w", err)
+	prevSet := make(map[uuid.UUID]bool, len(previousTechIDs))
+	for _, id := range previousTechIDs {
+		prevSet[id] = true
+	}
+
+	var toRemove, toAdd []uuid.UUID
+	for _, id := range previousTechIDs {
+		if !newSet[id] {
+			toRemove = append(toRemove, id)
+		}
+	}
+	for _, id := range technicianIDs {
+		if !prevSet[id] {
+			toAdd = append(toAdd, id)
+		}
+	}
+
+	for _, techID := range toRemove {
+		userID, uerr := qtx.GetTechnicianUserID(ctx, techID)
+		if uerr != nil {
+			return nil, nil, nil, false, fmt.Errorf("resolve removed technician: %w", uerr)
+		}
+		removedTechnicianUserIDs = append(removedTechnicianUserIDs, userID)
+		if err := qtx.DeleteBookingAssignmentForTechnician(ctx, sqlc.DeleteBookingAssignmentForTechnicianParams{
+			BookingID: bookingID, TechnicianID: techID,
+		}); err != nil {
+			return nil, nil, nil, false, fmt.Errorf("remove assignment: %w", err)
+		}
+	}
+	for _, techID := range toAdd {
+		if err := qtx.InsertBookingAssignment(ctx, sqlc.InsertBookingAssignmentParams{
+			BookingID: bookingID, TechnicianID: techID,
+		}); err != nil {
+			return nil, nil, nil, false, fmt.Errorf("insert assignment: %w", err)
+		}
+		addedTechnicianUserIDs = append(addedTechnicianUserIDs, techUserIDs[techID])
+	}
+
+	// Only touch status/log if the assigned set actually changed — a
+	// resubmit of the exact same selection is a no-op.
+	if len(toAdd) > 0 || len(toRemove) > 0 {
+		if err := qtx.SetBookingStatus(ctx, sqlc.SetBookingStatusParams{
+			Status: sqlc.BookingStatus(StatusAssigned), ID: bookingID,
+		}); err != nil {
+			return nil, nil, nil, false, fmt.Errorf("set assigned status: %w", err)
+		}
+		statusNote := "Technician assigned"
+		if isReassign {
+			statusNote = "Technician reassigned"
+		}
+		if err := qtx.InsertBookingStatusLog(ctx, sqlc.InsertBookingStatusLogParams{
+			BookingID: bookingID, Status: sqlc.BookingStatus(StatusAssigned), Note: statusNote,
+		}); err != nil {
+			return nil, nil, nil, false, fmt.Errorf("log status: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit tx: %w", err)
+		return nil, nil, nil, false, fmt.Errorf("commit tx: %w", err)
 	}
-	return r.GetBookingAsOwner(ctx, bookingID, shopID)
+	detail, err = r.GetBookingAsOwner(ctx, bookingID, shopID)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	return detail, addedTechnicianUserIDs, removedTechnicianUserIDs, isReassign, nil
 }
 
-// RescheduleDirectly updates scheduled_time for a pending booking (no approval needed).
-func (r *repository) RescheduleDirectly(ctx context.Context, bookingID, customerID uuid.UUID, newTime time.Time) error {
-	_, _, _, status, _, err := r.getBookingParties(ctx, bookingID)
+// IsTechnicianUserActive reports whether the technician account for this
+// user is currently active. A deactivated technician's session may still
+// hold a valid access token (deactivation only blocks new logins), so every
+// technician-task operation re-checks this rather than relying on login-time
+// gating alone.
+func (r *repository) IsTechnicianUserActive(ctx context.Context, technicianUserID uuid.UUID) (bool, error) {
+	active, err := sqlc.New(r.pool).IsTechnicianActiveByUserID(ctx, technicianUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
-		return err
+		return false, fmt.Errorf("check technician active: %w", err)
 	}
-	var actualCustomer uuid.UUID
-	if scanErr := r.pool.QueryRow(ctx,
-		"SELECT customer_id FROM bookings WHERE id = $1", bookingID,
-	).Scan(&actualCustomer); scanErr != nil {
-		return ErrBookingNotFound
-	}
-	if actualCustomer != customerID {
-		return ErrForbidden
-	}
-	if status != string(StatusPending) {
-		return ErrRescheduleNotAllowed
-	}
-
-	// Re-verify availability at the new time.
-	var shopID uuid.UUID
-	var totalDuration int
-	if err := r.pool.QueryRow(ctx,
-		"SELECT shop_id, total_estimated_duration FROM bookings WHERE id = $1", bookingID,
-	).Scan(&shopID, &totalDuration); err != nil {
-		return fmt.Errorf("get booking data: %w", err)
-	}
-	available, err := r.checkSlotAvailable(ctx, shopID, newTime, totalDuration)
-	if err != nil {
-		return err
-	}
-	if !available {
-		return ErrSlotUnavailable
-	}
-
-	if _, err := r.pool.Exec(ctx,
-		"UPDATE bookings SET scheduled_time = $2, updated_at = NOW() WHERE id = $1",
-		bookingID, newTime,
-	); err != nil {
-		return fmt.Errorf("reschedule booking: %w", err)
-	}
-	return nil
+	return active, nil
 }
 
-// CreateRescheduleRequest inserts a new reschedule_request record.
-func (r *repository) CreateRescheduleRequest(ctx context.Context, bookingID, requesterID, responderID uuid.UUID, proposedTime time.Time, reason string) (*RescheduleInfo, error) {
-	_, _, _, status, _, err := r.getBookingParties(ctx, bookingID)
+// ListTechnicianTasks returns all bookings assigned to the technician with the given user ID.
+func (r *repository) ListTechnicianTasks(ctx context.Context, technicianUserID uuid.UUID) ([]TechnicianTaskInfo, error) {
+	rows, err := sqlc.New(r.pool).ListTechnicianTasks(ctx, technicianUserID)
+	if err != nil {
+		return nil, fmt.Errorf("list technician tasks: %w", err)
+	}
+	tasks := make([]TechnicianTaskInfo, 0, len(rows))
+	for _, row := range rows {
+		serviceNames := row.ServiceNames
+		if serviceNames == nil {
+			serviceNames = []string{}
+		}
+		info := TechnicianTaskInfo{
+			ID:                      row.ID,
+			Code:                    row.Code,
+			ShopName:                row.ShopName,
+			ShopServiceMode:         row.ShopServiceMode,
+			CustomerName:            row.CustomerName,
+			CustomerProfileImageURL: row.CustomerProfileImageUrl,
+			Type:                    BookingType(row.BType),
+			Status:                  BookingStatus(row.BStatus),
+			ScheduledTime:           row.ScheduledTime,
+			TotalEstimatedDuration:  int(row.TotalEstimatedDuration),
+			AddressLine:             row.AddressLine,
+			ShopAddressLine:         row.ShopAddressLine,
+			ServiceNames:            serviceNames,
+			EstimatedMinTotal:       row.EstimatedMinTotal,
+			EstimatedMaxTotal:       row.EstimatedMaxTotal,
+			UpdatedAt:               row.UpdatedAt,
+		}
+		if row.InvoiceTotal >= 0 {
+			invoiceTotal := row.InvoiceTotal
+			info.InvoiceTotal = &invoiceTotal
+		}
+		if row.ActualDurationMinutes >= 0 {
+			actualDurationMinutes := int(row.ActualDurationMinutes)
+			info.ActualDurationMinutes = &actualDurationMinutes
+		}
+		tasks = append(tasks, info)
+	}
+	return tasks, nil
+}
+
+// GetTechnicianTask returns the full detail for a single task assigned to the technician.
+func (r *repository) GetTechnicianTask(ctx context.Context, taskID, technicianUserID uuid.UUID) (*TechnicianTaskDetail, error) {
+	q := sqlc.New(r.pool)
+	row, err := q.GetTechnicianTaskDetail(ctx, sqlc.GetTechnicianTaskDetailParams{
+		BookingID: taskID, TechnicianUserID: technicianUserID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrBookingNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get technician task: %w", err)
+	}
+	d := &TechnicianTaskDetail{
+		ID:                      row.ID,
+		Code:                    row.Code,
+		ShopName:                row.ShopName,
+		CustomerName:            row.CustomerName,
+		CustomerPhone:           row.CustomerPhone,
+		CustomerProfileImageURL: row.CustomerProfileImageUrl,
+		CustomerNote:            row.CustomerNote,
+		Type:                    BookingType(row.BType),
+		Status:                  BookingStatus(row.BStatus),
+		ScheduledTime:           row.ScheduledTime,
+		TotalEstimatedDuration:  int(row.TotalEstimatedDuration),
+		AddressLine:             row.AddressLine,
+		Lng:                     row.Longitude,
+		Lat:                     row.Latitude,
+		ShopAddressLine:         row.ShopAddressLine,
+		ShopLng:                 row.ShopLongitude,
+		ShopLat:                 row.ShopLatitude,
+	}
+
+	d.Services, err = r.fetchServices(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
-	if status != string(StatusConfirmed) && status != string(StatusAssigned) {
+	d.Images, err = r.fetchImages(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	techRows, err := q.ListTaskAssignedTechnicians(ctx, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("get assigned technicians: %w", err)
+	}
+	d.AssignedTechnicians = make([]AssignedTechnicianBrief, 0, len(techRows))
+	for _, tr := range techRows {
+		d.AssignedTechnicians = append(d.AssignedTechnicians, AssignedTechnicianBrief{
+			ID:              tr.ID,
+			FullName:        tr.FullName,
+			Phone:           tr.PhoneNumber,
+			ProfileImageURL: tr.ProfileImageUrl,
+			IsActive:        tr.IsActive,
+		})
+	}
+
+	logRows, err := q.ListBookingStatusLogs(ctx, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("get status logs: %w", err)
+	}
+	d.StatusLogs = make([]BookingStatusLog, 0, len(logRows))
+	for _, lr := range logRows {
+		sl := BookingStatusLog{ID: lr.ID, Status: lr.Status, CreatedAt: lr.CreatedAt}
+		if lr.Note.Valid {
+			note := lr.Note.String
+			sl.Note = &note
+		}
+		d.StatusLogs = append(d.StatusLogs, sl)
+	}
+
+	return d, nil
+}
+
+// AdvanceTechnicianTaskStatus validates and applies a technician-driven status transition.
+func (r *repository) AdvanceTechnicianTaskStatus(ctx context.Context, taskID, technicianUserID uuid.UUID, newStatus BookingStatus) error {
+	q := sqlc.New(r.pool)
+	currentStatusStr, err := q.GetTechnicianTaskStatus(ctx, sqlc.GetTechnicianTaskStatusParams{
+		BookingID: taskID, TechnicianUserID: technicianUserID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrBookingNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("get task status: %w", err)
+	}
+
+	allowed := map[BookingStatus][]BookingStatus{
+		StatusAssigned:  {StatusOnTheWay, StatusArrived},
+		StatusOnTheWay:  {StatusArrived},
+		StatusArrived:   {StatusChecking},
+		StatusChecking:  {StatusRepairing},
+		StatusRepairing: {StatusCompleted},
+	}
+	valid := false
+	for _, s := range allowed[BookingStatus(currentStatusStr)] {
+		if s == newStatus {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		return ErrInvalidBookingStatus
+	}
+
+	// The shop must finalize pricing before repair work (and certainly
+	// before completion) begins — these mirror the frontend's own gates,
+	// enforced here too since the frontend can't be trusted as the only
+	// checkpoint.
+	if newStatus == StatusRepairing || newStatus == StatusCompleted {
+		finalized, ferr := q.IsInvoiceFinalizedForBooking(ctx, taskID)
+		if ferr != nil {
+			return fmt.Errorf("check invoice finalized: %w", ferr)
+		}
+		if !finalized {
+			return ErrInvoiceNotFinalized
+		}
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	qtx := sqlc.New(tx)
+
+	if err := qtx.SetBookingStatus(ctx, sqlc.SetBookingStatusParams{
+		Status: sqlc.BookingStatus(newStatus), ID: taskID,
+	}); err != nil {
+		return fmt.Errorf("advance task status: %w", err)
+	}
+	if err := qtx.InsertBookingStatusLog(ctx, sqlc.InsertBookingStatusLogParams{
+		BookingID: taskID, Status: sqlc.BookingStatus(newStatus), Note: "",
+	}); err != nil {
+		return fmt.Errorf("log status: %w", err)
+	}
+
+	if newStatus == StatusChecking {
+		if err := qtx.InsertRepairReportIfNotExists(ctx, taskID); err != nil {
+			return fmt.Errorf("create repair report: %w", err)
+		}
+		if err := autoCreateInvoice(ctx, qtx, taskID); err != nil {
+			return fmt.Errorf("create invoice: %w", err)
+		}
+	}
+
+	return tx.Commit(ctx)
+}
+
+func autoCreateInvoice(ctx context.Context, q *sqlc.Queries, bookingID uuid.UUID) error {
+	code, err := generateCode("INV")
+	if err != nil {
+		return err
+	}
+	invoiceID, err := q.InsertInvoiceIfNotExists(ctx, sqlc.InsertInvoiceIfNotExistsParams{
+		Code: code, BookingID: bookingID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	if err := q.InsertInvoiceItemsFromBookingServices(ctx, sqlc.InsertInvoiceItemsFromBookingServicesParams{
+		InvoiceID: invoiceID, BookingID: bookingID,
+	}); err != nil {
+		return err
+	}
+
+	return q.RecalculateInvoiceTotals(ctx, invoiceID)
+}
+
+// RescheduleDirectly updates scheduled_time for a pending booking (no
+// approval needed) and logs it as an already-approved reschedule_requests
+// row for audit history. Returns the shop owner's user ID so the caller can
+// notify them, since this bypasses them entirely.
+func (r *repository) RescheduleDirectly(ctx context.Context, bookingID, customerID uuid.UUID, newTime time.Time) (uuid.UUID, error) {
+	_, _, ownerUserID, status, _, err := r.getBookingParties(ctx, bookingID)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	q := sqlc.New(r.pool)
+	actualCustomer, err := q.GetBookingCustomerID(ctx, bookingID)
+	if err != nil {
+		return uuid.Nil, ErrBookingNotFound
+	}
+	if actualCustomer != customerID {
+		return uuid.Nil, ErrForbidden
+	}
+	if status != string(StatusPending) {
+		return uuid.Nil, ErrRescheduleNotAllowed
+	}
+
+	// An owner may have already proposed a reschedule on this still-pending
+	// booking instead of rejecting it outright — that must be resolved
+	// (approved/rejected) before the customer can reschedule directly, so
+	// the two proposals can't race each other.
+	hasPending, err := q.CheckPendingRescheduleExists(ctx, bookingID)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("check pending reschedule: %w", err)
+	}
+	if hasPending {
+		return uuid.Nil, ErrPendingRescheduleExists
+	}
+
+	// Re-verify availability at the new time.
+	sched, err := q.GetBookingScheduleInfo(ctx, bookingID)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("get booking data: %w", err)
+	}
+	available, err := r.checkSlotAvailableQ(ctx, q, sched.ShopID, newTime, int(sched.TotalEstimatedDuration), bookingID)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if !available {
+		return uuid.Nil, ErrSlotUnavailable
+	}
+
+	if err := q.UpdateBookingScheduledTime(ctx, sqlc.UpdateBookingScheduledTimeParams{
+		ScheduledTime: newTime, ID: bookingID,
+	}); err != nil {
+		return uuid.Nil, fmt.Errorf("reschedule booking: %w", err)
+	}
+	if err := q.InsertResolvedRescheduleRequest(ctx, sqlc.InsertResolvedRescheduleRequestParams{
+		BookingID: bookingID, RequesterID: customerID, ProposedTime: newTime,
+	}); err != nil {
+		return uuid.Nil, fmt.Errorf("log reschedule: %w", err)
+	}
+	return ownerUserID, nil
+}
+
+// CreateRescheduleRequest inserts a new reschedule_request record.
+// isOwnerRequester selects which eligibility window applies: owners may
+// propose a reschedule any time up to "checking" (including while still
+// pending, as an alternative to rejecting outright); customers may only
+// request one post-confirmation, up to the technician starting the job.
+func (r *repository) CreateRescheduleRequest(ctx context.Context, bookingID, requesterID, responderID uuid.UUID, proposedTime time.Time, reason string, isOwnerRequester bool) (*RescheduleInfo, error) {
+	_, _, _, status, bookingType, err := r.getBookingParties(ctx, bookingID)
+	if err != nil {
+		return nil, err
+	}
+	allowed := customerRescheduleAllowed(BookingStatus(status), BookingType(bookingType))
+	if isOwnerRequester {
+		allowed = ownerRescheduleAllowed(BookingStatus(status))
+	}
+	if !allowed {
 		return nil, ErrRescheduleNotAllowed
 	}
 
+	q := sqlc.New(r.pool)
+
 	// Enforce only one pending request per booking.
-	var hasPending bool
-	if err := r.pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM reschedule_requests WHERE booking_id = $1 AND status = 'pending')",
-		bookingID,
-	).Scan(&hasPending); err != nil {
+	hasPending, err := q.CheckPendingRescheduleExists(ctx, bookingID)
+	if err != nil {
 		return nil, fmt.Errorf("check pending reschedule: %w", err)
 	}
 	if hasPending {
 		return nil, ErrPendingRescheduleExists
 	}
 
-	var info RescheduleInfo
-	var reqName string
-	err = r.pool.QueryRow(ctx, `
-		INSERT INTO reschedule_requests (booking_id, requester_id, responder_id, proposed_time, reason)
-		VALUES ($1, $2, $3, $4, NULLIF($5, ''))
-		RETURNING id, booking_id, requester_id, responder_id, proposed_time,
-		          COALESCE(reason, ''), status::text, requested_at
-	`, bookingID, requesterID, responderID, proposedTime, reason).Scan(
-		&info.ID, &info.BookingID, &info.RequesterID, &info.ResponderID,
-		&info.ProposedTime, &info.Reason, &info.Status, &info.RequestedAt,
-	)
+	// Customers must propose a time a technician can actually cover. Owners
+	// may override this — they can see reasons to accept or move to a given
+	// time that the system can't (e.g. a regular/walk-in customer) — so this
+	// check only applies to the customer-initiated path.
+	if !isOwnerRequester {
+		sched, err := q.GetBookingScheduleInfo(ctx, bookingID)
+		if err != nil {
+			return nil, fmt.Errorf("get booking data: %w", err)
+		}
+		available, err := r.checkSlotAvailableQ(ctx, q, sched.ShopID, proposedTime, int(sched.TotalEstimatedDuration), bookingID)
+		if err != nil {
+			return nil, err
+		}
+		if !available {
+			return nil, ErrSlotUnavailable
+		}
+	}
+
+	row, err := q.InsertRescheduleRequest(ctx, sqlc.InsertRescheduleRequestParams{
+		BookingID:    bookingID,
+		RequesterID:  requesterID,
+		ResponderID:  pgtype.UUID{Bytes: responderID, Valid: true},
+		ProposedTime: proposedTime,
+		Reason:       reason,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("create reschedule request: %w", err)
 	}
 
-	// Populate requester name.
-	_ = r.pool.QueryRow(ctx,
-		"SELECT full_name FROM users WHERE id = $1", requesterID,
-	).Scan(&reqName)
-	info.RequesterName = reqName
+	info := &RescheduleInfo{
+		ID:           row.ID,
+		BookingID:    row.BookingID,
+		RequesterID:  row.RequesterID,
+		ResponderID:  responderID,
+		ProposedTime: row.ProposedTime,
+		Reason:       row.Reason,
+		Status:       row.Status,
+		RequestedAt:  row.RequestedAt,
+	}
 
-	return &info, nil
+	// Populate requester name.
+	if reqName, err := q.GetUserFullName(ctx, requesterID); err == nil {
+		info.RequesterName = reqName
+	}
+
+	return info, nil
 }
 
 // GetRescheduleRequestForRespond fetches a pending reschedule request and
 // validates that the caller is the designated responder.
 func (r *repository) GetRescheduleRequestForRespond(ctx context.Context, requestID, responderID uuid.UUID) (bookingID uuid.UUID, requesterID uuid.UUID, proposedTime time.Time, status string, err error) {
-	err = r.pool.QueryRow(ctx, `
-		SELECT booking_id, requester_id, proposed_time, status::text
-		FROM reschedule_requests
-		WHERE id = $1
-	`, requestID).Scan(&bookingID, &requesterID, &proposedTime, &status)
-	if errors.Is(err, pgx.ErrNoRows) {
+	row, qerr := sqlc.New(r.pool).GetRescheduleRequestForRespond(ctx, requestID)
+	if errors.Is(qerr, pgx.ErrNoRows) {
 		err = ErrRescheduleRequestNotFound
 		return
 	}
-	if err != nil {
-		err = fmt.Errorf("get reschedule request: %w", err)
+	if qerr != nil {
+		err = fmt.Errorf("get reschedule request: %w", qerr)
 		return
 	}
-	if status != "pending" {
+	if row.Status != "pending" {
 		err = ErrRescheduleAlreadyResponded
 		return
 	}
-
-	// Verify the caller is the designated responder.
-	var dbResponderID pgtype.Text
-	_ = r.pool.QueryRow(ctx,
-		"SELECT responder_id::text FROM reschedule_requests WHERE id = $1", requestID,
-	).Scan(&dbResponderID)
-	if dbResponderID.Valid {
-		rID, _ := uuid.Parse(dbResponderID.String)
-		if rID != responderID {
-			err = ErrNotRescheduleResponder
-		}
-	} else {
+	if !row.ResponderID.Valid || uuid.UUID(row.ResponderID.Bytes) != responderID {
 		err = ErrNotRescheduleResponder
+		return
 	}
-	return
+	return row.BookingID, row.RequesterID, row.ProposedTime, row.Status, nil
 }
 
 // ApproveRescheduleRequest approves the request, updates booking time, and
@@ -953,62 +1510,56 @@ func (r *repository) ApproveRescheduleRequest(ctx context.Context, requestID, re
 		return uuid.Nil, fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	qtx := sqlc.New(tx)
 
-	var bookingStatus string
-	var totalDuration int
-	if err := tx.QueryRow(ctx,
-		"SELECT status::text, total_estimated_duration FROM bookings WHERE id = $1",
-		bookingID,
-	).Scan(&bookingStatus, &totalDuration); err != nil {
+	sched, err := qtx.GetBookingScheduleInfo(ctx, bookingID)
+	if err != nil {
 		return uuid.Nil, fmt.Errorf("get booking: %w", err)
 	}
 
 	// Update booking scheduled_time.
-	if _, err := tx.Exec(ctx,
-		"UPDATE bookings SET scheduled_time = $2, updated_at = NOW() WHERE id = $1",
-		bookingID, proposedTime,
-	); err != nil {
+	if err := qtx.UpdateBookingScheduledTime(ctx, sqlc.UpdateBookingScheduledTimeParams{
+		ScheduledTime: proposedTime, ID: bookingID,
+	}); err != nil {
 		return uuid.Nil, fmt.Errorf("update scheduled_time: %w", err)
 	}
 
-	// If assigned, check if the technician is still free at the new time.
-	if bookingStatus == string(StatusAssigned) {
-		var techID pgtype.Text
-		_ = tx.QueryRow(ctx, `
-			SELECT technician_id::text FROM booking_assignments
-			WHERE booking_id = $1 ORDER BY assigned_at DESC LIMIT 1
-		`, bookingID).Scan(&techID)
-
-		if techID.Valid {
-			tID, _ := uuid.Parse(techID.String)
-			ok, err := r.checkTechnicianAvailableQ(ctx, tx, tID, proposedTime, totalDuration, bookingID)
+	// If assigned, drop any technician no longer free at the new time, and
+	// fall back to "confirmed" if that empties out the assignment entirely.
+	if sched.Status == string(StatusAssigned) {
+		assignedTechIDs, techErr := qtx.ListBookingAssignedTechnicianIDs(ctx, bookingID)
+		if techErr != nil {
+			return uuid.Nil, fmt.Errorf("list assigned technicians: %w", techErr)
+		}
+		remaining := len(assignedTechIDs)
+		for _, techID := range assignedTechIDs {
+			ok, err := r.checkTechnicianAvailableQ(ctx, qtx, techID, proposedTime, int(sched.TotalEstimatedDuration), bookingID)
 			if err != nil {
 				return uuid.Nil, err
 			}
 			if !ok {
-				if _, err := tx.Exec(ctx,
-					"DELETE FROM booking_assignments WHERE booking_id = $1", bookingID,
-				); err != nil {
+				if err := qtx.DeleteBookingAssignmentForTechnician(ctx, sqlc.DeleteBookingAssignmentForTechnicianParams{
+					BookingID: bookingID, TechnicianID: techID,
+				}); err != nil {
 					return uuid.Nil, fmt.Errorf("remove assignment: %w", err)
 				}
-				if _, err := tx.Exec(ctx,
-					"UPDATE bookings SET status = 'confirmed', updated_at = NOW() WHERE id = $1",
-					bookingID,
-				); err != nil {
-					return uuid.Nil, fmt.Errorf("reset to confirmed: %w", err)
-				}
+				remaining--
+			}
+		}
+		if remaining == 0 && len(assignedTechIDs) > 0 {
+			if err := qtx.SetBookingStatus(ctx, sqlc.SetBookingStatusParams{
+				Status: sqlc.BookingStatus(StatusConfirmed), ID: bookingID,
+			}); err != nil {
+				return uuid.Nil, fmt.Errorf("reset to confirmed: %w", err)
 			}
 		}
 	}
 
 	// Mark the request approved.
-	var requesterID uuid.UUID
-	if err := tx.QueryRow(ctx, `
-		UPDATE reschedule_requests
-		SET status = 'approved', responder_id = $2, responded_at = NOW()
-		WHERE id = $1
-		RETURNING requester_id
-	`, requestID, responderID).Scan(&requesterID); err != nil {
+	requesterID, err := qtx.UpdateRescheduleRequestApproved(ctx, sqlc.UpdateRescheduleRequestApprovedParams{
+		ResponderID: pgtype.UUID{Bytes: responderID, Valid: true}, ID: requestID,
+	})
+	if err != nil {
 		return uuid.Nil, fmt.Errorf("approve request: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1019,14 +1570,11 @@ func (r *repository) ApproveRescheduleRequest(ctx context.Context, requestID, re
 
 // RejectRescheduleRequest rejects the request.
 func (r *repository) RejectRescheduleRequest(ctx context.Context, requestID, responderID uuid.UUID, reason string) (uuid.UUID, error) {
-	var requesterID uuid.UUID
-	err := r.pool.QueryRow(ctx, `
-		UPDATE reschedule_requests
-		SET status = 'rejected', rejection_reason = NULLIF($3, ''),
-		    responder_id = $2, responded_at = NOW()
-		WHERE id = $1
-		RETURNING requester_id
-	`, requestID, responderID, reason).Scan(&requesterID)
+	requesterID, err := sqlc.New(r.pool).UpdateRescheduleRequestRejected(ctx, sqlc.UpdateRescheduleRequestRejectedParams{
+		Reason:      reason,
+		ResponderID: pgtype.UUID{Bytes: responderID, Valid: true},
+		ID:          requestID,
+	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, ErrRescheduleRequestNotFound
 	}
@@ -1034,4 +1582,158 @@ func (r *repository) RejectRescheduleRequest(ctx context.Context, requestID, res
 		return uuid.Nil, fmt.Errorf("reject request: %w", err)
 	}
 	return requesterID, nil
+}
+
+// GetShopRepairReport returns the repair report for a booking belonging to the given shop.
+func (r *repository) GetShopRepairReport(ctx context.Context, bookingID, shopID uuid.UUID) (*BookingRepairReport, error) {
+	var exists bool
+	if err := r.pool.QueryRow(ctx,
+		"SELECT EXISTS(SELECT 1 FROM bookings WHERE id = $1 AND shop_id = $2)",
+		bookingID, shopID,
+	).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("verify booking: %w", err)
+	}
+	if !exists {
+		return nil, ErrBookingNotFound
+	}
+
+	var rr BookingRepairReport
+	var reportID uuid.UUID
+	var summary pgtype.Text
+	err := r.pool.QueryRow(ctx,
+		"SELECT id, summary FROM repair_reports WHERE booking_id = $1",
+		bookingID,
+	).Scan(&reportID, &summary)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrRepairReportNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get repair report: %w", err)
+	}
+	if summary.Valid {
+		rr.Summary = &summary.String
+	}
+
+	rows, err := r.pool.Query(ctx,
+		"SELECT id, booking_service_id, image_url FROM repair_report_images WHERE repair_report_id = $1 ORDER BY uploaded_at ASC, id ASC",
+		reportID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query report images: %w", err)
+	}
+	defer rows.Close()
+
+	rr.Images = []BookingReportImage{}
+	for rows.Next() {
+		var img BookingReportImage
+		if err := rows.Scan(&img.ID, &img.BookingServiceID, &img.ImageURL); err != nil {
+			return nil, fmt.Errorf("scan report image: %w", err)
+		}
+		rr.Images = append(rr.Images, img)
+	}
+	return &rr, rows.Err()
+}
+
+// GetCustomerRepairReport returns the repair report for a booking the customer owns.
+func (r *repository) GetCustomerRepairReport(ctx context.Context, bookingID, customerID uuid.UUID) (*BookingRepairReport, error) {
+	var exists bool
+	if err := r.pool.QueryRow(ctx,
+		"SELECT EXISTS(SELECT 1 FROM bookings WHERE id = $1 AND customer_id = $2)",
+		bookingID, customerID,
+	).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("verify booking: %w", err)
+	}
+	if !exists {
+		return nil, ErrBookingNotFound
+	}
+
+	var rr BookingRepairReport
+	var reportID uuid.UUID
+	var summary pgtype.Text
+	err := r.pool.QueryRow(ctx,
+		"SELECT id, summary FROM repair_reports WHERE booking_id = $1",
+		bookingID,
+	).Scan(&reportID, &summary)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrRepairReportNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get repair report: %w", err)
+	}
+	if summary.Valid {
+		rr.Summary = &summary.String
+	}
+
+	rows, err := r.pool.Query(ctx,
+		"SELECT id, booking_service_id, image_url FROM repair_report_images WHERE repair_report_id = $1 ORDER BY uploaded_at ASC, id ASC",
+		reportID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query report images: %w", err)
+	}
+	defer rows.Close()
+
+	rr.Images = []BookingReportImage{}
+	for rows.Next() {
+		var img BookingReportImage
+		if err := rows.Scan(&img.ID, &img.BookingServiceID, &img.ImageURL); err != nil {
+			return nil, fmt.Errorf("scan report image: %w", err)
+		}
+		rr.Images = append(rr.Images, img)
+	}
+	return &rr, rows.Err()
+}
+
+func (r *repository) GetInvoiceForEmail(ctx context.Context, bookingID uuid.UUID) (*emailInvoice, error) {
+	var inv emailInvoice
+	var invoiceID uuid.UUID
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, code, subtotal::text, discount::text, total::text
+		FROM invoices WHERE booking_id = $1
+	`, bookingID).Scan(&invoiceID, &inv.Code, &inv.Subtotal, &inv.Discount, &inv.Total)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get invoice for email: %w", err)
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT name, quantity, unit_price::text
+		FROM invoice_items WHERE invoice_id = $1
+		ORDER BY sort_order, created_at
+	`, invoiceID)
+	if err != nil {
+		return nil, fmt.Errorf("get invoice items for email: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var it emailInvoiceItem
+		if err := rows.Scan(&it.Name, &it.Quantity, &it.UnitPrice); err != nil {
+			return nil, fmt.Errorf("scan invoice item: %w", err)
+		}
+		inv.Items = append(inv.Items, it)
+	}
+	return &inv, rows.Err()
+}
+
+func (r *repository) GetAssignedTechnicianUserIDs(ctx context.Context, bookingID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT t.user_id
+		FROM booking_assignments ba
+		JOIN technicians t ON t.id = ba.technician_id
+		WHERE ba.booking_id = $1
+	`, bookingID)
+	if err != nil {
+		return nil, fmt.Errorf("get assigned technician user ids: %w", err)
+	}
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan technician user id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }

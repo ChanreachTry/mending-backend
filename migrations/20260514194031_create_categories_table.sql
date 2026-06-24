@@ -6,7 +6,7 @@ CREATE TABLE categories (
 
 INSERT INTO categories (name)
 VALUES
-  ('air conditioner'),
+  ('air conditioning'),
   ('electronics'),
   ('plumbing'),
   ('vehicle')

@@ -21,8 +21,6 @@ func NewHandler(svc Service, logger *zap.Logger) *Handler {
 	return &Handler{svc: svc, logger: logger}
 }
 
-// listRegistrations handles GET /admin/shop-registrations
-// Query params: status (pending|approved|rejected), limit, offset
 func (h *Handler) listRegistrations(c *gin.Context) {
 	status := c.Query("status")
 	switch status {
@@ -56,7 +54,6 @@ func (h *Handler) listRegistrations(c *gin.Context) {
 	})
 }
 
-// getRegistrationDetail handles GET /admin/shop-registrations/:id
 func (h *Handler) getRegistrationDetail(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -78,7 +75,6 @@ func (h *Handler) getRegistrationDetail(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"registration": detail})
 }
 
-// approveRegistration handles POST /admin/shop-registrations/:id/approve
 func (h *Handler) approveRegistration(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -113,7 +109,6 @@ func (h *Handler) approveRegistration(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// rejectRegistration handles POST /admin/shop-registrations/:id/reject
 func (h *Handler) rejectRegistration(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {

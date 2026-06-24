@@ -7,6 +7,7 @@ package sqlc
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -38,9 +39,9 @@ RETURNING id
 type CreateShopParams struct {
 	OwnerID         uuid.UUID   `json:"owner_id"`
 	Name            string      `json:"name"`
-	Description     pgtype.Text `json:"description"`
-	ProfileImageUrl pgtype.Text `json:"profile_image_url"`
-	CoverImageUrl   pgtype.Text `json:"cover_image_url"`
+	Description     string      `json:"description"`
+	ProfileImageUrl string      `json:"profile_image_url"`
+	CoverImageUrl   string      `json:"cover_image_url"`
 	AddressLine     string      `json:"address_line"`
 	Longitude       interface{} `json:"longitude"`
 	Latitude        interface{} `json:"latitude"`
@@ -80,8 +81,18 @@ func (q *Queries) CreateShopCategory(ctx context.Context, arg CreateShopCategory
 }
 
 const createShopContact = `-- name: CreateShopContact :exec
-INSERT INTO shop_contacts (shop_id, type, label, value, sort_order)
-VALUES ($1, $2::contact_type, $3, $4, $5)
+INSERT INTO shop_contacts (
+  shop_id,
+  type, label,
+  value,
+  sort_order
+) VALUES (
+  $1,
+  $2::contact_type,
+  $3,
+  $4,
+  $5
+)
 `
 
 type CreateShopContactParams struct {
@@ -104,8 +115,19 @@ func (q *Queries) CreateShopContact(ctx context.Context, arg CreateShopContactPa
 }
 
 const createShopOperatingHour = `-- name: CreateShopOperatingHour :exec
-INSERT INTO shop_operating_hours (shop_id, day_of_week, open_time, close_time, is_closed)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO shop_operating_hours (
+  shop_id,
+  day_of_week,
+  open_time,
+  close_time,
+  is_closed
+) VALUES (
+  $1,
+  $2,
+  $3,
+  $4,
+  $5
+)
 `
 
 type CreateShopOperatingHourParams struct {
@@ -124,5 +146,682 @@ func (q *Queries) CreateShopOperatingHour(ctx context.Context, arg CreateShopOpe
 		arg.CloseTime,
 		arg.IsClosed,
 	)
+	return err
+}
+
+const deleteShopCategoriesByShop = `-- name: DeleteShopCategoriesByShop :exec
+DELETE FROM shop_categories
+WHERE shop_id = $1
+`
+
+func (q *Queries) DeleteShopCategoriesByShop(ctx context.Context, shopID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteShopCategoriesByShop, shopID)
+	return err
+}
+
+const deleteShopContacts = `-- name: DeleteShopContacts :exec
+DELETE FROM shop_contacts
+WHERE shop_id = $1
+`
+
+func (q *Queries) DeleteShopContacts(ctx context.Context, shopID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteShopContacts, shopID)
+	return err
+}
+
+const deleteShopOperatingHours = `-- name: DeleteShopOperatingHours :exec
+DELETE FROM shop_operating_hours
+WHERE shop_id = $1
+`
+
+func (q *Queries) DeleteShopOperatingHours(ctx context.Context, shopID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteShopOperatingHours, shopID)
+	return err
+}
+
+const discoverShops = `-- name: DiscoverShops :many
+WITH filtered AS (
+  SELECT
+    s.id,
+    s.name,
+    COALESCE(s.profile_image_url, '') AS profile_image_url,
+    COALESCE(s.cover_image_url, '') AS cover_image_url,
+    s.address_line,
+    COALESCE(ST_Y(s.location::geometry), 0)::float8 AS latitude,
+    COALESCE(ST_X(s.location::geometry), 0)::float8 AS longitude,
+    s.service_mode::text AS service_mode,
+    s.average_rating::float8 AS average_rating,
+    s.review_count,
+    MIN(sv.min_price)::float8 AS price_min,
+    MAX(COALESCE(sv.max_price, sv.min_price))::float8 AS price_max,
+    array_remove(array_agg(DISTINCT c.name), NULL)::text[] AS category_names,
+    array_remove(array_agg(DISTINCT sv.name), NULL)::text[] AS service_names,
+    COALESCE(MAX(origin_dist.distance_km), -1)::float8 AS distance_km
+  FROM shops s
+  JOIN services sv ON sv.shop_id = s.id
+  LEFT JOIN shop_categories sc ON sc.shop_id = s.id
+  LEFT JOIN categories c ON c.id = sc.category_id
+  LEFT JOIN LATERAL (
+    SELECT ST_Distance(
+      s.location,
+      ST_SetSRID(ST_MakePoint($9::float8, $10::float8), 4326)::geography
+    ) / 1000.0 AS distance_km
+    WHERE $10::float8 IS NOT NULL AND $9::float8 IS NOT NULL
+  ) origin_dist ON true
+  WHERE s.status = 'approved'
+    AND s.owner_id != $11
+    AND (
+      $12::text IS NULL
+      OR s.name ILIKE '%' || $12::text || '%'
+      OR s.address_line ILIKE '%' || $12::text || '%'
+      OR EXISTS (
+        SELECT 1 FROM shop_categories sc2
+        JOIN categories c2 ON c2.id = sc2.category_id
+        WHERE sc2.shop_id = s.id AND c2.name ILIKE '%' || $12::text || '%'
+      )
+      OR EXISTS (
+        SELECT 1 FROM services sv2
+        WHERE sv2.shop_id = s.id AND sv2.name ILIKE '%' || $12::text || '%'
+      )
+    )
+  GROUP BY s.id, s.name, s.profile_image_url, s.cover_image_url, s.address_line, s.location, s.service_mode, s.average_rating, s.review_count
+)
+SELECT
+  id,
+  name,
+  profile_image_url,
+  cover_image_url,
+  address_line,
+  latitude,
+  longitude,
+  service_mode,
+  average_rating,
+  review_count,
+  price_min,
+  price_max,
+  category_names,
+  service_names,
+  distance_km,
+  COUNT(*) OVER()::bigint AS total_count
+FROM filtered
+WHERE
+  (cardinality($1::text[]) = 0 OR category_names && $1::text[])
+  AND ($2::float8 IS NULL OR average_rating >= $2::float8)
+  AND ($3::float8 IS NULL OR price_max >= $3::float8)
+  AND ($4::float8 IS NULL OR price_min <= $4::float8)
+  AND ($5::float8 IS NULL OR distance_km <= $5::float8)
+ORDER BY
+  CASE WHEN $6::text = 'distance' THEN distance_km END ASC NULLS LAST,
+  average_rating DESC,
+  review_count DESC
+LIMIT $8 OFFSET $7
+`
+
+type DiscoverShopsParams struct {
+	Categories     []string      `json:"categories"`
+	MinRating      pgtype.Float8 `json:"min_rating"`
+	PriceMin       pgtype.Float8 `json:"price_min"`
+	PriceMax       pgtype.Float8 `json:"price_max"`
+	MaxDistanceKm  pgtype.Float8 `json:"max_distance_km"`
+	SortBy         string        `json:"sort_by"`
+	PageOffset     int32         `json:"page_offset"`
+	PageLimit      int32         `json:"page_limit"`
+	Lng            pgtype.Float8 `json:"lng"`
+	Lat            pgtype.Float8 `json:"lat"`
+	ExcludeOwnerID uuid.UUID     `json:"exclude_owner_id"`
+	Search         pgtype.Text   `json:"search"`
+}
+
+type DiscoverShopsRow struct {
+	ID              uuid.UUID `json:"id"`
+	Name            string    `json:"name"`
+	ProfileImageUrl string    `json:"profile_image_url"`
+	CoverImageUrl   string    `json:"cover_image_url"`
+	AddressLine     string    `json:"address_line"`
+	Latitude        float64   `json:"latitude"`
+	Longitude       float64   `json:"longitude"`
+	ServiceMode     string    `json:"service_mode"`
+	AverageRating   float64   `json:"average_rating"`
+	ReviewCount     int32     `json:"review_count"`
+	PriceMin        float64   `json:"price_min"`
+	PriceMax        float64   `json:"price_max"`
+	CategoryNames   []string  `json:"category_names"`
+	ServiceNames    []string  `json:"service_names"`
+	DistanceKm      float64   `json:"distance_km"`
+	TotalCount      int64     `json:"total_count"`
+}
+
+func (q *Queries) DiscoverShops(ctx context.Context, arg DiscoverShopsParams) ([]DiscoverShopsRow, error) {
+	rows, err := q.db.Query(ctx, discoverShops,
+		arg.Categories,
+		arg.MinRating,
+		arg.PriceMin,
+		arg.PriceMax,
+		arg.MaxDistanceKm,
+		arg.SortBy,
+		arg.PageOffset,
+		arg.PageLimit,
+		arg.Lng,
+		arg.Lat,
+		arg.ExcludeOwnerID,
+		arg.Search,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DiscoverShopsRow{}
+	for rows.Next() {
+		var i DiscoverShopsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.ProfileImageUrl,
+			&i.CoverImageUrl,
+			&i.AddressLine,
+			&i.Latitude,
+			&i.Longitude,
+			&i.ServiceMode,
+			&i.AverageRating,
+			&i.ReviewCount,
+			&i.PriceMin,
+			&i.PriceMax,
+			&i.CategoryNames,
+			&i.ServiceNames,
+			&i.DistanceKm,
+			&i.TotalCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getMyRegistration = `-- name: GetMyRegistration :one
+SELECT
+  s.id,
+  s.name,
+  s.status::text AS status,
+  COALESCE(s.description, '') AS description,
+  s.address_line,
+  s.service_mode::text AS service_mode,
+  COALESCE(s.profile_image_url, '') AS profile_image_url,
+  COALESCE(s.cover_image_url, '') AS cover_image_url,
+  sr.id AS registration_id,
+  sr.status::text AS registration_status,
+  COALESCE(sr.rejection_reason, '') AS rejection_reason,
+  sr.submitted_at,
+  sr.reviewed_at
+FROM shops s
+JOIN shop_registrations sr ON sr.shop_id = s.id
+WHERE s.owner_id = $1
+ORDER BY sr.submitted_at DESC
+LIMIT 1
+`
+
+type GetMyRegistrationRow struct {
+	ID                 uuid.UUID          `json:"id"`
+	Name               string             `json:"name"`
+	Status             string             `json:"status"`
+	Description        string             `json:"description"`
+	AddressLine        string             `json:"address_line"`
+	ServiceMode        string             `json:"service_mode"`
+	ProfileImageUrl    string             `json:"profile_image_url"`
+	CoverImageUrl      string             `json:"cover_image_url"`
+	RegistrationID     uuid.UUID          `json:"registration_id"`
+	RegistrationStatus string             `json:"registration_status"`
+	RejectionReason    string             `json:"rejection_reason"`
+	SubmittedAt        time.Time          `json:"submitted_at"`
+	ReviewedAt         pgtype.Timestamptz `json:"reviewed_at"`
+}
+
+func (q *Queries) GetMyRegistration(ctx context.Context, ownerID uuid.UUID) (GetMyRegistrationRow, error) {
+	row := q.db.QueryRow(ctx, getMyRegistration, ownerID)
+	var i GetMyRegistrationRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Status,
+		&i.Description,
+		&i.AddressLine,
+		&i.ServiceMode,
+		&i.ProfileImageUrl,
+		&i.CoverImageUrl,
+		&i.RegistrationID,
+		&i.RegistrationStatus,
+		&i.RejectionReason,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
+	)
+	return i, err
+}
+
+const getMyShop = `-- name: GetMyShop :one
+SELECT
+  s.id,
+  s.name,
+  s.status::text AS status,
+  sr.id AS registration_id,
+  sr.status::text AS registration_status
+FROM shops s
+JOIN shop_registrations sr ON sr.shop_id = s.id
+WHERE s.owner_id = $1
+ORDER BY sr.submitted_at DESC
+LIMIT 1
+`
+
+type GetMyShopRow struct {
+	ID                 uuid.UUID `json:"id"`
+	Name               string    `json:"name"`
+	Status             string    `json:"status"`
+	RegistrationID     uuid.UUID `json:"registration_id"`
+	RegistrationStatus string    `json:"registration_status"`
+}
+
+func (q *Queries) GetMyShop(ctx context.Context, ownerID uuid.UUID) (GetMyShopRow, error) {
+	row := q.db.QueryRow(ctx, getMyShop, ownerID)
+	var i GetMyShopRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Status,
+		&i.RegistrationID,
+		&i.RegistrationStatus,
+	)
+	return i, err
+}
+
+const getOwnerAndShopName = `-- name: GetOwnerAndShopName :one
+SELECT u.id, u.full_name, COALESCE(u.email, '') AS email, s.name AS shop_name
+FROM users u, shops s
+WHERE u.id = $1 AND s.id = $2
+`
+
+type GetOwnerAndShopNameParams struct {
+	OwnerID uuid.UUID `json:"owner_id"`
+	ShopID  uuid.UUID `json:"shop_id"`
+}
+
+type GetOwnerAndShopNameRow struct {
+	ID       uuid.UUID `json:"id"`
+	FullName string    `json:"full_name"`
+	Email    string    `json:"email"`
+	ShopName string    `json:"shop_name"`
+}
+
+func (q *Queries) GetOwnerAndShopName(ctx context.Context, arg GetOwnerAndShopNameParams) (GetOwnerAndShopNameRow, error) {
+	row := q.db.QueryRow(ctx, getOwnerAndShopName, arg.OwnerID, arg.ShopID)
+	var i GetOwnerAndShopNameRow
+	err := row.Scan(
+		&i.ID,
+		&i.FullName,
+		&i.Email,
+		&i.ShopName,
+	)
+	return i, err
+}
+
+const getOwnerShopState = `-- name: GetOwnerShopState :one
+SELECT id, status::text AS status FROM shops
+WHERE owner_id = $1
+`
+
+type GetOwnerShopStateRow struct {
+	ID     uuid.UUID `json:"id"`
+	Status string    `json:"status"`
+}
+
+func (q *Queries) GetOwnerShopState(ctx context.Context, ownerID uuid.UUID) (GetOwnerShopStateRow, error) {
+	row := q.db.QueryRow(ctx, getOwnerShopState, ownerID)
+	var i GetOwnerShopStateRow
+	err := row.Scan(&i.ID, &i.Status)
+	return i, err
+}
+
+const getShopCategories = `-- name: GetShopCategories :many
+SELECT c.id, c.name
+FROM shop_categories sc
+JOIN categories c ON c.id = sc.category_id
+WHERE sc.shop_id = $1
+ORDER BY c.name
+`
+
+func (q *Queries) GetShopCategories(ctx context.Context, shopID uuid.UUID) ([]Category, error) {
+	rows, err := q.db.Query(ctx, getShopCategories, shopID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Category{}
+	for rows.Next() {
+		var i Category
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getShopName = `-- name: GetShopName :one
+SELECT name FROM shops
+WHERE id = $1
+`
+
+func (q *Queries) GetShopName(ctx context.Context, id uuid.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, getShopName, id)
+	var name string
+	err := row.Scan(&name)
+	return name, err
+}
+
+const getShopProfileByID = `-- name: GetShopProfileByID :one
+SELECT
+  s.id,
+  s.name,
+  s.status::text AS status,
+  COALESCE(s.description, '') AS description,
+  s.address_line,
+  COALESCE(ST_X(s.location::geometry), 0)::float8 AS longitude,
+  COALESCE(ST_Y(s.location::geometry), 0)::float8 AS latitude,
+  s.service_mode::text AS service_mode,
+  COALESCE(s.profile_image_url, '') AS profile_image_url,
+  COALESCE(s.cover_image_url, '') AS cover_image_url,
+  s.average_rating::float8 AS average_rating,
+  s.review_count,
+  s.created_at,
+  s.updated_at
+FROM shops s
+WHERE s.id = $1 AND s.status = 'approved'
+`
+
+type GetShopProfileByIDRow struct {
+	ID              uuid.UUID `json:"id"`
+	Name            string    `json:"name"`
+	Status          string    `json:"status"`
+	Description     string    `json:"description"`
+	AddressLine     string    `json:"address_line"`
+	Longitude       float64   `json:"longitude"`
+	Latitude        float64   `json:"latitude"`
+	ServiceMode     string    `json:"service_mode"`
+	ProfileImageUrl string    `json:"profile_image_url"`
+	CoverImageUrl   string    `json:"cover_image_url"`
+	AverageRating   float64   `json:"average_rating"`
+	ReviewCount     int32     `json:"review_count"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+func (q *Queries) GetShopProfileByID(ctx context.Context, id uuid.UUID) (GetShopProfileByIDRow, error) {
+	row := q.db.QueryRow(ctx, getShopProfileByID, id)
+	var i GetShopProfileByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Status,
+		&i.Description,
+		&i.AddressLine,
+		&i.Longitude,
+		&i.Latitude,
+		&i.ServiceMode,
+		&i.ProfileImageUrl,
+		&i.CoverImageUrl,
+		&i.AverageRating,
+		&i.ReviewCount,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getShopProfileByOwner = `-- name: GetShopProfileByOwner :one
+SELECT
+  s.id,
+  s.name,
+  s.status::text AS status,
+  COALESCE(s.description, '') AS description,
+  s.address_line,
+  COALESCE(ST_X(s.location::geometry), 0)::float8 AS longitude,
+  COALESCE(ST_Y(s.location::geometry), 0)::float8 AS latitude,
+  s.service_mode::text AS service_mode,
+  COALESCE(s.profile_image_url, '') AS profile_image_url,
+  COALESCE(s.cover_image_url, '') AS cover_image_url,
+  s.average_rating::float8 AS average_rating,
+  s.review_count,
+  s.created_at,
+  s.updated_at
+FROM shops s
+WHERE s.owner_id = $1
+`
+
+type GetShopProfileByOwnerRow struct {
+	ID              uuid.UUID `json:"id"`
+	Name            string    `json:"name"`
+	Status          string    `json:"status"`
+	Description     string    `json:"description"`
+	AddressLine     string    `json:"address_line"`
+	Longitude       float64   `json:"longitude"`
+	Latitude        float64   `json:"latitude"`
+	ServiceMode     string    `json:"service_mode"`
+	ProfileImageUrl string    `json:"profile_image_url"`
+	CoverImageUrl   string    `json:"cover_image_url"`
+	AverageRating   float64   `json:"average_rating"`
+	ReviewCount     int32     `json:"review_count"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+func (q *Queries) GetShopProfileByOwner(ctx context.Context, ownerID uuid.UUID) (GetShopProfileByOwnerRow, error) {
+	row := q.db.QueryRow(ctx, getShopProfileByOwner, ownerID)
+	var i GetShopProfileByOwnerRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Status,
+		&i.Description,
+		&i.AddressLine,
+		&i.Longitude,
+		&i.Latitude,
+		&i.ServiceMode,
+		&i.ProfileImageUrl,
+		&i.CoverImageUrl,
+		&i.AverageRating,
+		&i.ReviewCount,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getShopServiceMode = `-- name: GetShopServiceMode :one
+SELECT service_mode::text AS service_mode FROM shops
+WHERE id = $1
+`
+
+func (q *Queries) GetShopServiceMode(ctx context.Context, id uuid.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, getShopServiceMode, id)
+	var service_mode string
+	err := row.Scan(&service_mode)
+	return service_mode, err
+}
+
+const hasShopByOwnerID = `-- name: HasShopByOwnerID :one
+SELECT EXISTS(
+  SELECT 1 FROM shops
+  WHERE owner_id = $1
+)
+`
+
+func (q *Queries) HasShopByOwnerID(ctx context.Context, ownerID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasShopByOwnerID, ownerID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const listShopContacts = `-- name: ListShopContacts :many
+SELECT 
+  id,
+  type::text AS type,
+  COALESCE(label, '') AS label,
+  value,
+  sort_order
+FROM shop_contacts
+WHERE shop_id = $1
+ORDER BY sort_order
+`
+
+type ListShopContactsRow struct {
+	ID        uuid.UUID `json:"id"`
+	Type      string    `json:"type"`
+	Label     string    `json:"label"`
+	Value     string    `json:"value"`
+	SortOrder int32     `json:"sort_order"`
+}
+
+func (q *Queries) ListShopContacts(ctx context.Context, shopID uuid.UUID) ([]ListShopContactsRow, error) {
+	rows, err := q.db.Query(ctx, listShopContacts, shopID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListShopContactsRow{}
+	for rows.Next() {
+		var i ListShopContactsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Type,
+			&i.Label,
+			&i.Value,
+			&i.SortOrder,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listShopOperatingHours = `-- name: ListShopOperatingHours :many
+SELECT 
+  id,
+  day_of_week,
+  open_time,
+  close_time,
+  is_closed
+FROM shop_operating_hours
+WHERE shop_id = $1
+ORDER BY day_of_week
+`
+
+type ListShopOperatingHoursRow struct {
+	ID        uuid.UUID   `json:"id"`
+	DayOfWeek int16       `json:"day_of_week"`
+	OpenTime  pgtype.Time `json:"open_time"`
+	CloseTime pgtype.Time `json:"close_time"`
+	IsClosed  bool        `json:"is_closed"`
+}
+
+func (q *Queries) ListShopOperatingHours(ctx context.Context, shopID uuid.UUID) ([]ListShopOperatingHoursRow, error) {
+	rows, err := q.db.Query(ctx, listShopOperatingHours, shopID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListShopOperatingHoursRow{}
+	for rows.Next() {
+		var i ListShopOperatingHoursRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DayOfWeek,
+			&i.OpenTime,
+			&i.CloseTime,
+			&i.IsClosed,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const patchShopProfile = `-- name: PatchShopProfile :one
+UPDATE shops SET
+  name              = CASE WHEN $1::text <> '' THEN $1::text ELSE name END,
+  description       = CASE WHEN $2::text <> '' THEN $2::text ELSE description END,
+  address_line      = CASE WHEN $3::text <> '' THEN $3::text ELSE address_line END,
+  location          = CASE WHEN $3::text <> '' THEN ST_SetSRID(ST_MakePoint($4::float8, $5::float8), 4326) ELSE location END,
+  service_mode      = CASE WHEN $6::text <> '' THEN $6::service_mode ELSE service_mode END,
+  profile_image_url = CASE WHEN $7::text <> '' THEN $7::text ELSE profile_image_url END,
+  cover_image_url   = CASE WHEN $8::text <> '' THEN $8::text ELSE cover_image_url END
+WHERE owner_id = $9
+RETURNING id
+`
+
+type PatchShopProfileParams struct {
+	Name            string    `json:"name"`
+	Description     string    `json:"description"`
+	AddressLine     string    `json:"address_line"`
+	Longitude       float64   `json:"longitude"`
+	Latitude        float64   `json:"latitude"`
+	ServiceMode     string    `json:"service_mode"`
+	ProfileImageUrl string    `json:"profile_image_url"`
+	CoverImageUrl   string    `json:"cover_image_url"`
+	OwnerID         uuid.UUID `json:"owner_id"`
+}
+
+func (q *Queries) PatchShopProfile(ctx context.Context, arg PatchShopProfileParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, patchShopProfile,
+		arg.Name,
+		arg.Description,
+		arg.AddressLine,
+		arg.Longitude,
+		arg.Latitude,
+		arg.ServiceMode,
+		arg.ProfileImageUrl,
+		arg.CoverImageUrl,
+		arg.OwnerID,
+	)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const resetShopStatusToPending = `-- name: ResetShopStatusToPending :exec
+UPDATE shops SET
+  status = 'pending'
+WHERE id = $1
+`
+
+func (q *Queries) ResetShopStatusToPending(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, resetShopStatusToPending, id)
+	return err
+}
+
+const setShopStatus = `-- name: SetShopStatus :exec
+UPDATE shops SET status = $1::shop_status, updated_at = NOW()
+WHERE id = $2
+`
+
+type SetShopStatusParams struct {
+	Status ShopStatus `json:"status"`
+	ID     uuid.UUID  `json:"id"`
+}
+
+func (q *Queries) SetShopStatus(ctx context.Context, arg SetShopStatusParams) error {
+	_, err := q.db.Exec(ctx, setShopStatus, arg.Status, arg.ID)
 	return err
 }

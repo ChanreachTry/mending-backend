@@ -4,70 +4,38 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/mail"
-	"net/url"
-	"strings"
+	"html/template"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 
 	"github.com/ChanreachTry/mending-backend/internal/auth"
+	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/email"
 	"github.com/ChanreachTry/mending-backend/internal/notification"
+	"github.com/ChanreachTry/mending-backend/internal/storage"
 	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
 
-// normalizeAndValidateContacts validates each contact's type and applies
-// type-appropriate normalization/validation: phone numbers are normalized to
-// the canonical +855 form (same rules as the owner's phone_number), while
-// email and url contacts are checked for well-formedness without rewriting.
-func normalizeAndValidateContacts(contacts []ContactInput) error {
-	for i := range contacts {
-		value := strings.TrimSpace(contacts[i].Value)
-		switch contacts[i].Type {
-		case "phone":
-			normalized, err := validation.NormalizeCambodiaPhone(value)
-			if err != nil {
-				return fmt.Errorf("contact %d: %w", i, err)
-			}
-			value = normalized
-		case "email":
-			if value == "" || len(value) > 254 {
-				return fmt.Errorf("contact %d: email must be between 1 and 254 characters", i)
-			}
-			if _, err := mail.ParseAddress(value); err != nil {
-				return fmt.Errorf("contact %d: invalid email address", i)
-			}
-		case "url":
-			if value == "" || len(value) > 2048 {
-				return fmt.Errorf("contact %d: url must be between 1 and 2048 characters", i)
-			}
-			parsed, err := url.ParseRequestURI(value)
-			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-				return fmt.Errorf("contact %d: url must be a valid http(s) URL", i)
-			}
-		default:
-			return fmt.Errorf("invalid contact type %q: must be phone, email, or url", contacts[i].Type)
-		}
-		contacts[i].Value = value
-	}
-	return nil
-}
-
 type Service interface {
 	RegisterShop(ctx context.Context, input RegisterShopInput) (*auth.CallbackResult, error)
-	RetryRegistration(ctx context.Context, input UpdateShopInput) (*RegistrationResult, error)
+	RetryRegistration(ctx context.Context, input RegisterShopInput) (*RegistrationResult, error)
 	GetShopSummary(ctx context.Context, ownerID uuid.UUID) (*MyShop, error)
 	GetRegistrationStatus(ctx context.Context, ownerID uuid.UUID) (*MyRegistration, error)
+
 	GetShopProfile(ctx context.Context, ownerID uuid.UUID) (*ShopProfile, error)
-	UpdateShopProfile(ctx context.Context, input UpdateShopInput) error
+	UpdateShopProfile(ctx context.Context, input UpdateShopProfileInput) error
+
 	ListCategories(ctx context.Context) ([]Category, error)
-	DiscoverShops(ctx context.Context) ([]ShopSummaryItem, error)
+
+	DiscoverShops(ctx context.Context, callerID uuid.UUID, input DiscoverShopsInput) (*DiscoverShopsResult, error)
 	GetShopDetails(ctx context.Context, shopID uuid.UUID) (*ShopDetails, error)
-	// service management
+
 	CreateService(ctx context.Context, ownerID uuid.UUID, input CreateServiceInput) (*ServiceItem, error)
 	ListServices(ctx context.Context, ownerID uuid.UUID) ([]ServiceItem, error)
+	ListServicesForTechnicianBooking(ctx context.Context, technicianUserID, bookingID uuid.UUID) ([]ServiceItem, error)
 	UpdateService(ctx context.Context, ownerID, serviceID uuid.UUID, patch PatchServiceInput) error
 	DeleteService(ctx context.Context, ownerID, serviceID uuid.UUID) error
 }
@@ -77,25 +45,201 @@ type service struct {
 	authSvc auth.Service
 	hub     *notification.Hub
 	mailer  *email.Mailer
+	srv     *config.ServerConfig
+	store   storage.Storage
 	logger  *zap.Logger
 }
 
-func NewService(repo Repository, authSvc auth.Service, hub *notification.Hub, mailer *email.Mailer, logger *zap.Logger) Service {
+func NewService(repo Repository, authSvc auth.Service, hub *notification.Hub, mailer *email.Mailer, srv *config.ServerConfig, store storage.Storage, logger *zap.Logger) Service {
 	return &service{
 		repo:    repo,
 		authSvc: authSvc,
 		hub:     hub,
 		mailer:  mailer,
+		srv:     srv,
+		store:   store,
 		logger:  logger,
 	}
+}
+
+func (s *service) RegisterShop(ctx context.Context, input RegisterShopInput) (*auth.CallbackResult, error) {
+	state, err := s.repo.GetOwnerShopState(ctx, input.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("check existing shop: %w", err)
+	}
+	if state.HasShop {
+		return nil, ErrShopRegistrationAlreadySubmitted
+	}
+
+	fullName, normalizedPhone, err := validateOwnerFields(input.FullName, input.PhoneNumber)
+	if err != nil {
+		return nil, err
+	}
+	input.FullName = fullName
+	input.PhoneNumber = normalizedPhone
+
+	current, err := s.repo.GetUserByID(ctx, input.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("get user: %w", err)
+	}
+	var oldOwnerImageURL string
+	if input.ProfileImageURL == "" {
+		input.ProfileImageURL = current.ProfileImageURL
+	} else {
+		oldOwnerImageURL = current.ProfileImageURL
+	}
+
+	categoryIDs, err := validateShopFields(&input)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := s.repo.RegisterShop(ctx, input, categoryIDs)
+	if err != nil {
+		return nil, fmt.Errorf("register shop: %w", err)
+	}
+	s.deleteStoredImage(ctx, oldOwnerImageURL)
+
+	tokenResult, err := s.authSvc.IssueTokensForUser(ctx, input.UserID, "shop_owner")
+	if err != nil {
+		return nil, fmt.Errorf("issue tokens: %w", err)
+	}
+
+	s.notifyAdminsOfRegistration(result, false)
+
+	return tokenResult, nil
+}
+
+func (s *service) RetryRegistration(ctx context.Context, input RegisterShopInput) (*RegistrationResult, error) {
+	state, err := s.repo.GetOwnerShopState(ctx, input.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("check existing shop: %w", err)
+	}
+	switch {
+	case !state.HasShop:
+		return nil, ErrShopNotFound
+	case state.ShopStatus == "approved":
+		return nil, ErrShopAlreadyRegistered
+	case state.ShopStatus == "pending":
+		return nil, ErrRegistrationPending
+	}
+
+	fullName, normalizedPhone, err := validateOwnerFields(input.FullName, input.PhoneNumber)
+	if err != nil {
+		return nil, err
+	}
+	input.FullName = fullName
+	input.PhoneNumber = normalizedPhone
+
+	current, err := s.repo.GetUserByID(ctx, input.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("get user: %w", err)
+	}
+	var oldOwnerImageURL string
+	if input.ProfileImageURL == "" {
+		input.ProfileImageURL = current.ProfileImageURL
+	} else {
+		oldOwnerImageURL = current.ProfileImageURL
+	}
+
+	currentShop, err := s.repo.GetShopProfile(ctx, input.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("get shop profile: %w", err)
+	}
+	var oldShopProfileImageURL, oldShopCoverImageURL string
+	if input.ShopProfileImageURL == "" {
+		input.ShopProfileImageURL = currentShop.ProfileImageURL
+	} else {
+		oldShopProfileImageURL = currentShop.ProfileImageURL
+	}
+	if input.CoverImageURL == "" {
+		input.CoverImageURL = currentShop.CoverImageURL
+	} else {
+		oldShopCoverImageURL = currentShop.CoverImageURL
+	}
+
+	categoryIDs, err := validateShopFields(&input)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := s.repo.RetryRegistration(ctx, input, categoryIDs)
+	if err != nil {
+		return nil, fmt.Errorf("retry registration: %w", err)
+	}
+	s.deleteStoredImage(ctx, oldOwnerImageURL)
+	s.deleteStoredImage(ctx, oldShopProfileImageURL)
+	s.deleteStoredImage(ctx, oldShopCoverImageURL)
+
+	s.notifyAdminsOfRegistration(result, true)
+
+	return &result, nil
 }
 
 func (s *service) ListCategories(ctx context.Context) ([]Category, error) {
 	return s.repo.ListCategories(ctx)
 }
 
-func (s *service) DiscoverShops(ctx context.Context) ([]ShopSummaryItem, error) {
-	return s.repo.DiscoverShops(ctx)
+const (
+	discoverDefaultLimit = 20
+	// discoverMaxLimit also bounds the customer map page's "show every
+	// matching shop as a marker" request (no pagination there), not just
+	// the paginated dashboard list — keep it well above a typical page size.
+	discoverMaxLimit = 200
+)
+
+func (s *service) DiscoverShops(ctx context.Context, callerID uuid.UUID, input DiscoverShopsInput) (*DiscoverShopsResult, error) {
+	input.ExcludeOwnerID = callerID
+
+	switch input.SortBy {
+	case "":
+		input.SortBy = "rating"
+	case "rating", "distance":
+	default:
+		return nil, &validation.ValidationError{Message: "sort must be 'rating' or 'distance'"}
+	}
+
+	if (input.Lat == nil) != (input.Lng == nil) {
+		return nil, &validation.ValidationError{Message: "lat and lng must be provided together"}
+	}
+	if input.Lat != nil && (*input.Lat < -90 || *input.Lat > 90) {
+		return nil, &validation.ValidationError{Message: "lat must be between -90 and 90"}
+	}
+	if input.Lng != nil && (*input.Lng < -180 || *input.Lng > 180) {
+		return nil, &validation.ValidationError{Message: "lng must be between -180 and 180"}
+	}
+	if input.Lat == nil {
+		// Distance sort/radius are meaningless without an origin point.
+		input.SortBy = "rating"
+		input.MaxDistanceKm = nil
+	}
+
+	if input.MinRating != nil && (*input.MinRating < 0 || *input.MinRating > 5) {
+		return nil, &validation.ValidationError{Message: "rating must be between 0 and 5"}
+	}
+	if input.PriceMin != nil && *input.PriceMin < 0 {
+		return nil, &validation.ValidationError{Message: "price_min must not be negative"}
+	}
+	if input.PriceMax != nil && *input.PriceMax < 0 {
+		return nil, &validation.ValidationError{Message: "price_max must not be negative"}
+	}
+	if input.PriceMin != nil && input.PriceMax != nil && *input.PriceMin > *input.PriceMax {
+		return nil, &validation.ValidationError{Message: "price_min must not be greater than price_max"}
+	}
+	if input.MaxDistanceKm != nil && *input.MaxDistanceKm <= 0 {
+		return nil, &validation.ValidationError{Message: "distance must be greater than 0"}
+	}
+
+	if input.Page < 1 {
+		input.Page = 1
+	}
+	if input.Limit <= 0 {
+		input.Limit = discoverDefaultLimit
+	} else if input.Limit > discoverMaxLimit {
+		input.Limit = discoverMaxLimit
+	}
+
+	return s.repo.DiscoverShops(ctx, input)
 }
 
 func (s *service) GetShopDetails(ctx context.Context, shopID uuid.UUID) (*ShopDetails, error) {
@@ -110,9 +254,14 @@ func (s *service) GetShopDetails(ctx context.Context, shopID uuid.UUID) (*ShopDe
 	if err != nil {
 		return nil, fmt.Errorf("list shop services: %w", err)
 	}
+	hasTechnician, err := s.repo.ShopHasActiveTechnician(ctx, shopID)
+	if err != nil {
+		return nil, fmt.Errorf("check shop technicians: %w", err)
+	}
 	return &ShopDetails{
-		ShopProfile: *profile,
-		Services:    services,
+		ShopProfile:         *profile,
+		Services:            services,
+		HasActiveTechnician: hasTechnician,
 	}, nil
 }
 
@@ -149,156 +298,41 @@ func (s *service) GetShopProfile(ctx context.Context, ownerID uuid.UUID) (*ShopP
 	return profile, nil
 }
 
-func (s *service) UpdateShopProfile(ctx context.Context, input UpdateShopInput) error {
-	if input.ServiceMode != "" {
-		switch input.ServiceMode {
-		case "in_store", "on_site", "both":
-		default:
-			return fmt.Errorf("invalid service_mode %q: must be in_store, on_site, or both", input.ServiceMode)
+func (s *service) UpdateShopProfile(ctx context.Context, input UpdateShopProfileInput) error {
+	state, err := s.repo.GetOwnerShopState(ctx, input.UserID)
+	if err != nil {
+		return fmt.Errorf("check existing shop: %w", err)
+	}
+	if !state.HasShop {
+		return ErrShopNotFound
+	}
+
+	var oldProfileImageURL, oldCoverImageURL string
+	if input.ProfileImageURL != "" || input.CoverImageURL != "" {
+		current, err := s.repo.GetShopProfile(ctx, input.UserID)
+		if err != nil {
+			return fmt.Errorf("get shop profile: %w", err)
+		}
+		if input.ProfileImageURL != "" {
+			oldProfileImageURL = current.ProfileImageURL
+		}
+		if input.CoverImageURL != "" {
+			oldCoverImageURL = current.CoverImageURL
 		}
 	}
-	if input.Contacts != nil {
-		for _, c := range *input.Contacts {
-			switch c.Type {
-			case "phone", "email", "url":
-			default:
-				return fmt.Errorf("invalid contact type %q: must be phone, email, or url", c.Type)
-			}
-		}
-	}
-	if err := s.repo.UpdateShopProfile(ctx, input); err != nil {
+
+	categoryIDs, err := validateOptionalShopFields(&input)
+	if err != nil {
 		return err
 	}
+
+	if err := s.repo.UpdateShopProfile(ctx, input, categoryIDs); err != nil {
+		return err
+	}
+	s.deleteStoredImage(ctx, oldProfileImageURL)
+	s.deleteStoredImage(ctx, oldCoverImageURL)
+
 	return nil
-}
-
-func (s *service) RegisterShop(ctx context.Context, input RegisterShopInput) (*auth.CallbackResult, error) {
-	state, err := s.repo.GetOwnerShopState(ctx, input.UserID)
-	if err != nil {
-		return nil, fmt.Errorf("check existing shop: %w", err)
-	}
-	if state.HasShop {
-		return nil, ErrShopRegistrationAlreadySubmitted
-	}
-
-	switch input.ServiceMode {
-	case "in_store", "on_site", "both":
-	default:
-		return nil, fmt.Errorf("invalid service_mode %q: must be in_store, on_site, or both", input.ServiceMode)
-	}
-	if err := normalizeAndValidateContacts(input.Contacts); err != nil {
-		return nil, err
-	}
-
-	current, err := s.repo.GetUserByID(ctx, input.UserID)
-	if err != nil {
-		return nil, fmt.Errorf("get user: %w", err)
-	}
-	if input.FullName = strings.TrimSpace(input.FullName); input.FullName == "" {
-		input.FullName = current.FullName
-	}
-	if input.ProfileImageURL == "" {
-		input.ProfileImageURL = current.ProfileImageUrl.String
-	}
-
-	result, err := s.repo.RegisterShop(ctx, input)
-	if err != nil {
-		return nil, fmt.Errorf("register shop: %w", err)
-	}
-
-	tokenResult, err := s.authSvc.IssueTokensForUser(ctx, input.UserID)
-	if err != nil {
-		return nil, fmt.Errorf("issue tokens: %w", err)
-	}
-
-	s.notifyAdminsOfRegistration(result, false)
-
-	return tokenResult, nil
-}
-
-func (s *service) RetryRegistration(ctx context.Context, input UpdateShopInput) (*RegistrationResult, error) {
-	state, err := s.repo.GetOwnerShopState(ctx, input.UserID)
-	if err != nil {
-		return nil, fmt.Errorf("check existing shop: %w", err)
-	}
-	switch {
-	case !state.HasShop:
-		return nil, ErrShopNotFound
-	case state.ShopStatus == "approved":
-		return nil, ErrShopAlreadyRegistered
-	case state.ShopStatus == "pending":
-		return nil, ErrRegistrationPending
-	}
-
-	if input.ServiceMode != "" {
-		switch input.ServiceMode {
-		case "in_store", "on_site", "both":
-		default:
-			return nil, fmt.Errorf("invalid service_mode %q: must be in_store, on_site, or both", input.ServiceMode)
-		}
-	}
-	if input.Contacts != nil {
-		if err := normalizeAndValidateContacts(*input.Contacts); err != nil {
-			return nil, err
-		}
-	}
-
-	if err := s.repo.UpdateShopProfile(ctx, input); err != nil {
-		return nil, fmt.Errorf("update shop profile: %w", err)
-	}
-
-	result, err := s.repo.ReRegisterShop(ctx, state.ShopID, input.UserID)
-	if err != nil {
-		return nil, fmt.Errorf("re-register shop: %w", err)
-	}
-
-	s.notifyAdminsOfRegistration(result, true)
-
-	return &result, nil
-}
-
-// notifyAdminsOfRegistration pushes a real-time SSE event and emails admins
-// about a new (or re-submitted) shop registration awaiting review.
-func (s *service) notifyAdminsOfRegistration(result RegistrationResult, resubmission bool) {
-	verb := "submitted"
-	if resubmission {
-		verb = "re-submitted"
-	}
-
-	event := notification.Event{
-		ID:       result.RegistrationID.String(),
-		Type:     "shop_registration",
-		Title:    "New Shop Registration",
-		Body:     fmt.Sprintf("'%s' has %s a registration request.", result.ShopName, verb),
-		Metadata: []byte(fmt.Sprintf(`{"shop_id":%q,"registration_id":%q}`, result.ShopID, result.RegistrationID)),
-	}
-	for _, admin := range result.AdminUsers {
-		s.hub.Publish(admin.ID, event)
-	}
-
-	go s.sendAdminEmails(result.AdminUsers, result.ShopName, result.RegistrationID.String())
-}
-
-func (s *service) sendAdminEmails(admins []AdminUser, shopName, registrationID string) {
-	to := make([]string, 0, len(admins))
-	for _, a := range admins {
-		if a.Email != "" {
-			to = append(to, a.Email)
-		}
-	}
-	if len(to) == 0 {
-		return
-	}
-
-	subject := "New Shop Registration: " + shopName
-	body := fmt.Sprintf(`<p>A new shop registration has been submitted.</p>
-<p><strong>Shop Name:</strong> %s</p>
-<p><strong>Registration ID:</strong> %s</p>
-<p>Please review it in the admin panel.</p>`, shopName, registrationID)
-
-	if err := s.mailer.Send(to, subject, body); err != nil {
-		s.logger.Error("failed to send admin notification email", zap.Error(err))
-	}
 }
 
 func (s *service) CreateService(ctx context.Context, ownerID uuid.UUID, input CreateServiceInput) (*ServiceItem, error) {
@@ -307,17 +341,34 @@ func (s *service) CreateService(ctx context.Context, ownerID uuid.UUID, input Cr
 		return nil, err
 	}
 	input.ShopID = shopID
-	if err := validateServiceFields(ServiceFields{
+	fields := ServiceFields{
 		Name:              input.Name,
+		Description:       input.Description,
 		PricingMode:       input.PricingMode,
 		MinPrice:          input.MinPrice,
 		MaxPrice:          input.MaxPrice,
 		ServiceType:       input.ServiceType,
 		ServiceMode:       input.ServiceMode,
 		EstimatedDuration: input.EstimatedDuration,
-	}); err != nil {
+	}
+	if err := validateServiceFields(&fields); err != nil {
 		return nil, err
 	}
+	input.Name = fields.Name
+	input.Description = fields.Description
+	input.PricingMode = fields.PricingMode
+	input.ServiceType = fields.ServiceType
+	input.ServiceMode = fields.ServiceMode
+	input.EstimatedDuration = fields.EstimatedDuration
+
+	constraints, err := s.repo.GetShopServiceConstraints(ctx, shopID)
+	if err != nil {
+		return nil, fmt.Errorf("get shop service constraints: %w", err)
+	}
+	if err := validateServiceAgainstShop(constraints, input.CategoryID, input.ServiceMode); err != nil {
+		return nil, err
+	}
+
 	item, err := s.repo.CreateService(ctx, input)
 	if err != nil {
 		return nil, fmt.Errorf("create service: %w", err)
@@ -333,6 +384,14 @@ func (s *service) ListServices(ctx context.Context, ownerID uuid.UUID) ([]Servic
 	items, err := s.repo.ListShopServices(ctx, shopID)
 	if err != nil {
 		return nil, fmt.Errorf("list services: %w", err)
+	}
+	return items, nil
+}
+
+func (s *service) ListServicesForTechnicianBooking(ctx context.Context, technicianUserID, bookingID uuid.UUID) ([]ServiceItem, error) {
+	items, err := s.repo.ListServicesForTechnicianBooking(ctx, technicianUserID, bookingID)
+	if err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -395,15 +454,31 @@ func (s *service) UpdateService(ctx context.Context, ownerID, serviceID uuid.UUI
 		merged.MaxPrice = nil
 	}
 
-	if err := validateServiceFields(ServiceFields{
+	fields := ServiceFields{
 		Name:              merged.Name,
+		Description:       merged.Description,
 		PricingMode:       merged.PricingMode,
 		MinPrice:          merged.MinPrice,
 		MaxPrice:          merged.MaxPrice,
 		ServiceType:       merged.ServiceType,
 		ServiceMode:       merged.ServiceMode,
 		EstimatedDuration: merged.EstimatedDuration,
-	}); err != nil {
+	}
+	if err := validateServiceFields(&fields); err != nil {
+		return err
+	}
+	merged.Name = fields.Name
+	merged.Description = fields.Description
+	merged.PricingMode = fields.PricingMode
+	merged.ServiceType = fields.ServiceType
+	merged.ServiceMode = fields.ServiceMode
+	merged.EstimatedDuration = fields.EstimatedDuration
+
+	constraints, err := s.repo.GetShopServiceConstraints(ctx, shopID)
+	if err != nil {
+		return fmt.Errorf("get shop service constraints: %w", err)
+	}
+	if err := validateServiceAgainstShop(constraints, merged.CategoryID, merged.ServiceMode); err != nil {
 		return err
 	}
 
@@ -416,6 +491,195 @@ func (s *service) DeleteService(ctx context.Context, ownerID, serviceID uuid.UUI
 		return err
 	}
 	return s.repo.DeleteService(ctx, serviceID, shopID)
+}
+
+func validateServiceFields(f *ServiceFields) error {
+	name, err := validation.ValidateServiceName(f.Name)
+	if err != nil {
+		return err
+	}
+	f.Name = name
+
+	description, err := validation.ValidateServiceDescription(f.Description)
+	if err != nil {
+		return err
+	}
+	f.Description = description
+
+	pricingMode, err := validation.ValidatePricing(f.PricingMode, f.MinPrice, f.MaxPrice)
+	if err != nil {
+		return err
+	}
+	f.PricingMode = pricingMode
+
+	serviceType, err := validation.ValidateServiceType(f.ServiceType)
+	if err != nil {
+		return err
+	}
+	f.ServiceType = serviceType
+
+	serviceMode, err := validation.ValidateServiceMode(f.ServiceMode, false)
+	if err != nil {
+		return err
+	}
+	f.ServiceMode = serviceMode
+
+	duration, err := validation.ValidateEstimatedDuration(f.EstimatedDuration)
+	if err != nil {
+		return err
+	}
+	f.EstimatedDuration = duration
+
+	return nil
+}
+
+func validateServiceAgainstShop(constraints ServiceConstraints, categoryID uuid.UUID, serviceMode string) error {
+	if !slices.Contains(constraints.CategoryIDs, categoryID) {
+		return &validation.ValidationError{Message: "category must be one of the shop's selected categories"}
+	}
+
+	if constraints.ServiceMode != "both" && serviceMode != constraints.ServiceMode {
+		return &validation.ValidationError{Message: fmt.Sprintf("service mode must match the shop's service mode (%s)", constraints.ServiceMode)}
+	}
+
+	return nil
+}
+
+func validateOwnerFields(fullName, phoneNumber string) (string, string, error) {
+	fullName, err := validation.ValidateFullName(fullName)
+	if err != nil {
+		return "", "", err
+	}
+	normalizedPhone, err := validation.ValidatePhoneNumber(phoneNumber)
+	if err != nil {
+		return "", "", err
+	}
+	return fullName, normalizedPhone, nil
+}
+
+func validateOptionalShopFields(input *UpdateShopProfileInput) ([]uuid.UUID, error) {
+	if input.ServiceMode != "" {
+		mode, err := validation.ValidateServiceMode(input.ServiceMode, true)
+		if err != nil {
+			return nil, err
+		}
+		input.ServiceMode = mode
+	}
+	if input.Name != "" {
+		name, err := validation.ValidateShopName(input.Name)
+		if err != nil {
+			return nil, err
+		}
+		input.Name = name
+	}
+	if input.Description != "" {
+		description, err := validation.ValidateShopDescription(input.Description)
+		if err != nil {
+			return nil, err
+		}
+		input.Description = description
+	}
+	if input.AddressLine != "" {
+		addressLine, err := validation.ValidateAddressLine(input.AddressLine)
+		if err != nil {
+			return nil, err
+		}
+		if err := validation.ValidateCambodiaCoordinates(input.Latitude, input.Longitude); err != nil {
+			return nil, err
+		}
+		input.AddressLine = addressLine
+	}
+	if input.ProfileImageURL != "" {
+		profileImageURL, err := validation.ValidateImageURL(input.ProfileImageURL)
+		if err != nil {
+			return nil, err
+		}
+		input.ProfileImageURL = profileImageURL
+	}
+	if input.CoverImageURL != "" {
+		coverImageURL, err := validation.ValidateImageURL(input.CoverImageURL)
+		if err != nil {
+			return nil, err
+		}
+		input.CoverImageURL = coverImageURL
+	}
+	var categoryIDs []uuid.UUID
+	if input.CategoryIDs != nil {
+		ids, err := validation.ValidateCategoryIDs(*input.CategoryIDs)
+		if err != nil {
+			return nil, err
+		}
+		categoryIDs = ids
+	}
+	if input.Contacts != nil {
+		if err := validation.ValidateContacts(*input.Contacts); err != nil {
+			return nil, err
+		}
+	}
+	if input.OperatingHours != nil {
+		if err := validation.ValidateOperatingHours(*input.OperatingHours); err != nil {
+			return nil, err
+		}
+	}
+
+	return categoryIDs, nil
+}
+
+func validateShopFields(input *RegisterShopInput) ([]uuid.UUID, error) {
+	name, err := validation.ValidateShopName(input.ShopName)
+	if err != nil {
+		return nil, err
+	}
+	input.ShopName = name
+
+	description, err := validation.ValidateShopDescription(input.Description)
+	if err != nil {
+		return nil, err
+	}
+	input.Description = description
+
+	mode, err := validation.ValidateServiceMode(input.ServiceMode, true)
+	if err != nil {
+		return nil, err
+	}
+	input.ServiceMode = mode
+
+	addressLine, err := validation.ValidateAddressLine(input.AddressLine)
+	if err != nil {
+		return nil, err
+	}
+	input.AddressLine = addressLine
+
+	if err := validation.ValidateFloatCoordinates(input.Latitude, input.Longitude); err != nil {
+		return nil, err
+	}
+
+	shopProfileImageURL, err := validation.ValidateImageURL(input.ShopProfileImageURL)
+	if err != nil {
+		return nil, err
+	}
+	input.ShopProfileImageURL = shopProfileImageURL
+
+	shopCoverImageURL, err := validation.ValidateImageURL(input.CoverImageURL)
+	if err != nil {
+		return nil, err
+	}
+	input.CoverImageURL = shopCoverImageURL
+
+	if err := validation.ValidateContacts(input.Contacts); err != nil {
+		return nil, err
+	}
+
+	if err := validation.ValidateOperatingHours(input.OperatingHours); err != nil {
+		return nil, err
+	}
+
+	categoryIDs, err := validation.ValidateCategoryIDs(input.CategoryIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	return categoryIDs, nil
 }
 
 func (s *service) resolveApprovedShop(ctx context.Context, ownerID uuid.UUID) (uuid.UUID, error) {
@@ -432,39 +696,79 @@ func (s *service) resolveApprovedShop(ctx context.Context, ownerID uuid.UUID) (u
 	return state.ShopID, nil
 }
 
-func validateServiceFields(f ServiceFields) error {
-	if f.Name == "" {
-		return &ValidationError{"Name is required"}
+func (s *service) notifyAdminsOfRegistration(result RegistrationResult, resubmission bool) {
+	verb := "submitted"
+	if resubmission {
+		verb = "re-submitted"
 	}
-	switch f.PricingMode {
-	case "fixed", "range":
-	default:
-		return &ValidationError{"Pricing mode must be fixed or range"}
+
+	event := notification.Event{
+		ID:       result.RegistrationID.String(),
+		Type:     "shop_registration",
+		Title:    "New Shop Registration",
+		Body:     fmt.Sprintf("'%s' has %s a registration request.", result.ShopName, verb),
+		Metadata: []byte(fmt.Sprintf(`{"shop_id":%q,"registration_id":%q}`, result.ShopID, result.RegistrationID)),
 	}
-	if f.MinPrice < 0 {
-		return &ValidationError{"Min price must be >= 0"}
+	for _, admin := range result.AdminUsers {
+		s.hub.Publish(admin.ID, event)
 	}
-	if f.PricingMode == "fixed" && f.MaxPrice != nil {
-		return &ValidationError{"Max price must not be set for fixed pricing"}
+
+	go s.sendAdminEmails(result.AdminUsers, result.ShopName, result.RegistrationID.String(), resubmission)
+}
+
+func (s *service) sendAdminEmails(admins []AdminUser, shopName, registrationID string, resubmission bool) {
+	to := make([]string, 0, len(admins))
+	for _, a := range admins {
+		if a.Email != "" {
+			to = append(to, a.Email)
+		}
 	}
-	if f.PricingMode == "range" && f.MaxPrice == nil {
-		return &ValidationError{"Max price is required for range pricing"}
+	if len(to) == 0 {
+		return
 	}
-	if f.PricingMode == "range" && *f.MaxPrice <= f.MinPrice {
-		return &ValidationError{"Max price must be greater than min price"}
+
+	verb := "submitted"
+	subject := "New Shop Registration: " + shopName
+	if resubmission {
+		verb = "re-submitted"
+		subject = "Shop Registration Re-submitted: " + shopName
 	}
-	switch f.ServiceType {
-	case "standard", "diagnostic":
-	default:
-		return &ValidationError{"Service type must be standard or diagnostic"}
+
+	reviewURL := fmt.Sprintf("%s/admin/requests/%s", s.srv.FrontendURL, registrationID)
+
+	body := template.HTML(fmt.Sprintf(`
+<p>Hi there,</p>
+<p><strong>%s</strong> just %s a shop registration and is waiting on your review before they can start taking bookings.</p>`,
+		shopName, verb))
+
+	infoNote := template.HTML(fmt.Sprintf(
+		`Registration ID: <strong>%s</strong>. The sooner this gets reviewed, the sooner a new shop owner can get started on Mending.`,
+		registrationID))
+
+	html, err := email.Render(email.TemplateData{
+		Title:        "New Shop Registration",
+		Subtitle:     shopName + " is waiting for review",
+		Body:         body,
+		InfoNote:     infoNote,
+		CTALabel:     "Review Registration",
+		CTAURL:       reviewURL,
+		AssetBaseURL: s.srv.FrontendURL,
+	})
+	if err != nil {
+		s.logger.Error("failed to render admin notification email", zap.Error(err))
+		return
 	}
-	switch f.ServiceMode {
-	case "in_store", "on_site":
-	default:
-		return &ValidationError{"Service mode must be in_store or on_site"}
+
+	if err := s.mailer.Send(to, subject, html); err != nil {
+		s.logger.Error("failed to send admin notification email", zap.Error(err))
 	}
-	if f.EstimatedDuration <= 0 {
-		return &ValidationError{"Estimated duration must be > 0"}
+}
+
+func (s *service) deleteStoredImage(ctx context.Context, url string) {
+	if url == "" {
+		return
 	}
-	return nil
+	if err := s.store.DeleteByURL(ctx, url); err != nil {
+		s.logger.Warn("failed to delete replaced image from storage", zap.String("url", url), zap.Error(err))
+	}
 }

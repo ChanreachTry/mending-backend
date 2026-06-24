@@ -4,21 +4,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
 
-type ContactInput struct {
-	Type      string `json:"type"`
-	Label     string `json:"label"`
-	Value     string `json:"value"`
-	SortOrder int32  `json:"sort_order"`
-}
+type ContactInput = validation.ContactInput
 
-type OperatingHourInput struct {
-	DayOfWeek int16  `json:"day_of_week"`
-	IsClosed  bool   `json:"is_closed"`
-	OpenTime  string `json:"open_time"`
-	CloseTime string `json:"close_time"`
-}
+type OperatingHourInput = validation.OperatingHourInput
 
 type RegisterShopInput struct {
 	UserID              uuid.UUID
@@ -33,9 +25,24 @@ type RegisterShopInput struct {
 	Latitude            float64
 	Longitude           float64
 	ServiceMode         string
-	CategoryIDs         []uuid.UUID
+	CategoryIDs         []string
 	Contacts            []ContactInput
 	OperatingHours      []OperatingHourInput
+}
+
+type UpdateShopProfileInput struct {
+	UserID          uuid.UUID
+	Name            string
+	Description     string
+	AddressLine     string
+	Latitude        float64
+	Longitude       float64
+	ProfileImageURL string
+	CoverImageURL   string
+	ServiceMode     string
+	CategoryIDs     *[]string
+	Contacts        *[]ContactInput
+	OperatingHours  *[]OperatingHourInput
 }
 
 type RegistrationResult struct {
@@ -53,6 +60,11 @@ type AdminUser struct {
 type Category struct {
 	ID   uuid.UUID `json:"id"`
 	Name string    `json:"name"`
+}
+
+type OwnerInfo struct {
+	FullName        string
+	ProfileImageURL string
 }
 
 type OwnerShopState struct {
@@ -137,8 +149,14 @@ type ServiceItem struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+type ServiceConstraints struct {
+	ServiceMode string
+	CategoryIDs []uuid.UUID
+}
+
 type ServiceFields struct {
 	Name              string
+	Description       string
 	PricingMode       string
 	MinPrice          float64
 	MaxPrice          *float64
@@ -188,13 +206,15 @@ type UpdateServiceInput struct {
 
 type ShopDetails struct {
 	ShopProfile
-	Services []ServiceItem `json:"services"`
+	Services            []ServiceItem `json:"services"`
+	HasActiveTechnician bool          `json:"has_active_technician"`
 }
 
 type ShopSummaryItem struct {
 	ID              uuid.UUID `json:"id"`
 	Name            string    `json:"name"`
 	ProfileImageURL string    `json:"profile_image_url,omitempty"`
+	CoverImageURL   string    `json:"cover_image_url,omitempty"`
 	AddressLine     string    `json:"address_line"`
 	Latitude        float64   `json:"latitude"`
 	Longitude       float64   `json:"longitude"`
@@ -203,19 +223,34 @@ type ShopSummaryItem struct {
 	ReviewCount     int32     `json:"review_count"`
 	PriceMin        float64   `json:"price_min"`
 	PriceMax        float64   `json:"price_max"`
+	CategoryNames   []string  `json:"categories"`
+	ServiceNames    []string  `json:"service_names,omitempty"`
+	DistanceKm      *float64  `json:"distance_km,omitempty"`
 }
 
-type UpdateShopInput struct {
-	UserID          uuid.UUID
-	Name            string
-	Description     string
-	AddressLine     string
-	Latitude        float64
-	Longitude       float64
-	ServiceMode     string
-	ProfileImageURL string
-	CoverImageURL   string
-	CategoryIDs     *[]uuid.UUID
-	Contacts        *[]ContactInput
-	OperatingHours  *[]OperatingHourInput
+// DiscoverShopsInput holds the filter/sort/pagination criteria for browsing
+// approved shops. SortBy is "rating" or "distance"; "distance" only takes
+// effect when Lat/Lng are both set, since there is no origin to sort from
+// otherwise.
+type DiscoverShopsInput struct {
+	ExcludeOwnerID uuid.UUID
+	Search         string
+	Categories     []string
+	MinRating      *float64
+	PriceMin       *float64
+	PriceMax       *float64
+	MaxDistanceKm  *float64
+	SortBy         string
+	Lat            *float64
+	Lng            *float64
+	Page           int
+	Limit          int
+}
+
+type DiscoverShopsResult struct {
+	Shops      []ShopSummaryItem
+	Total      int64
+	Page       int
+	Limit      int
+	TotalPages int
 }

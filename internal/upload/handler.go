@@ -3,26 +3,19 @@ package upload
 import (
 	"net/http"
 
-	"github.com/gabriel-vasile/mimetype"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
 	"github.com/ChanreachTry/mending-backend/internal/storage"
+	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
-
-const maxImageSize = 5 << 20 // 5MB
-
-var allowedImageTypes = map[string]bool{
-	"image/jpeg": true,
-	"image/png":  true,
-	"image/webp": true,
-}
 
 var folderByType = map[string]string{
 	"profile":      "profiles",
 	"shop-profile": "shops/profiles",
 	"shop-cover":   "shops/covers",
 	"review":       "reviews",
+	"report-image": "reports",
 }
 
 type Handler struct {
@@ -49,18 +42,9 @@ func (h *Handler) UploadImage(c *gin.Context) {
 	}
 	defer file.Close()
 
-	if header.Size > maxImageSize {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "file too large, max 5MB"})
-		return
-	}
-
-	mime, err := mimetype.DetectReader(file)
+	mimeType, err := validation.ValidateImage(file, header.Size)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "cannot detect file type"})
-		return
-	}
-	if !allowedImageTypes[mime.String()] {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "only jpeg, png, and webp images are allowed"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -69,7 +53,7 @@ func (h *Handler) UploadImage(c *gin.Context) {
 		return
 	}
 
-	url, err := h.store.Upload(c.Request.Context(), folder, header.Filename, file, header.Size, mime.String())
+	url, err := h.store.Upload(c.Request.Context(), folder, header.Filename, file, header.Size, mimeType)
 	if err != nil {
 		h.logger.Error("storage upload failed", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "upload failed"})

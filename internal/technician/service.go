@@ -3,14 +3,18 @@ package technician
 import (
 	"context"
 	"fmt"
+	"html/template"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/ChanreachTry/mending-backend/internal/auth"
 	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/email"
+	"github.com/ChanreachTry/mending-backend/internal/storage"
+	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
 
 const emailVerifyTokenTTL = 24 * time.Hour
@@ -30,21 +34,25 @@ type Service interface {
 }
 
 type service struct {
-	repo   Repository
-	mailer *email.Mailer
-	auth   *config.AuthConfig
-	srv    *config.ServerConfig
-	logger *zap.Logger
+	repo    Repository
+	authSvc auth.Service
+	mailer  *email.Mailer
+	auth    *config.AuthConfig
+	srv     *config.ServerConfig
+	store   storage.Storage
+	logger  *zap.Logger
 }
 
 func NewService(
 	repo Repository,
+	authSvc auth.Service,
 	mailer *email.Mailer,
-	auth *config.AuthConfig,
+	authCfg *config.AuthConfig,
 	srv *config.ServerConfig,
+	store storage.Storage,
 	logger *zap.Logger,
 ) Service {
-	return &service{repo: repo, mailer: mailer, auth: auth, srv: srv, logger: logger}
+	return &service{repo: repo, authSvc: authSvc, mailer: mailer, auth: authCfg, srv: srv, store: store, logger: logger}
 }
 
 func (s *service) resolveApprovedShop(ctx context.Context, ownerID uuid.UUID) (uuid.UUID, error) {
@@ -64,6 +72,9 @@ func (s *service) resolveApprovedShop(ctx context.Context, ownerID uuid.UUID) (u
 func (s *service) CreateTechnician(ctx context.Context, ownerID uuid.UUID, input CreateTechnicianInput) (*TechnicianInfo, error) {
 	shopID, err := s.resolveApprovedShop(ctx, ownerID)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateTechnicianFields(&input); err != nil {
 		return nil, err
 	}
 	if err := validateSchedule(input.Schedule); err != nil {
@@ -118,30 +129,63 @@ func (s *service) UpdateTechnician(ctx context.Context, ownerID, techID uuid.UUI
 	if err != nil {
 		return err
 	}
+	if err := validateOptionalTechnicianFields(&input); err != nil {
+		return err
+	}
 	if input.Schedule != nil {
 		if err := validateSchedule(*input.Schedule); err != nil {
 			return err
 		}
 	}
-	var tech *TechnicianInfo
-	if input.Email != nil {
-		tech, err = s.repo.GetTechnician(ctx, techID, shopID)
+	var techInfo *TechnicianInfo
+	if input.Email != nil || input.ProfileImageURL != nil || input.Password != nil {
+		techInfo, err = s.repo.GetTechnician(ctx, techID, shopID)
 		if err != nil {
 			return err
-		}
-		taken, err := s.repo.CheckEmailExists(ctx, *input.Email, tech.UserID)
-		if err != nil {
-			return err
-		}
-		if taken {
-			return ErrEmailTaken
 		}
 	}
+
+	var pendingEmail string
+	if input.Email != nil {
+		if *input.Email == techInfo.Email {
+			input.Email = nil
+		} else {
+			taken, err := s.repo.CheckEmailExists(ctx, *input.Email, techInfo.UserID)
+			if err != nil {
+				return err
+			}
+			if taken {
+				return ErrEmailTaken
+			}
+			pendingEmail = *input.Email
+			input.Email = nil
+		}
+	}
+
+	var oldProfileImageURL string
+	if input.ProfileImageURL != nil {
+		oldProfileImageURL = techInfo.ProfileImageURL
+	}
+	resettingPassword := input.Password != nil
+
 	if err := s.repo.UpdateTechnician(ctx, techID, shopID, input); err != nil {
 		return err
 	}
-	if input.Email != nil {
-		s.sendEmailVerification(tech.UserID, tech.FullName, *input.Email)
+	s.deleteStoredImage(ctx, oldProfileImageURL)
+
+	// An owner resetting a technician's password is an administrative action
+	// on someone else's account, not the technician proving their own
+	// identity — the old password is being invalidated by a third party, so
+	// any existing session under it should be killed immediately.
+	if resettingPassword {
+		if err := s.authSvc.LogoutAll(ctx, techInfo.UserID); err != nil {
+			s.logger.Warn("failed to revoke technician sessions after password reset",
+				zap.String("user_id", techInfo.UserID.String()), zap.Error(err))
+		}
+	}
+
+	if pendingEmail != "" {
+		s.sendEmailVerification(techInfo.UserID, techInfo.FullName, pendingEmail)
 	}
 	return nil
 }
@@ -153,13 +197,28 @@ func (s *service) sendEmailVerification(userID uuid.UUID, fullName, emailAddr st
 		return
 	}
 	verifyURL := fmt.Sprintf("%s/profile/verify-email?token=%s", s.srv.FrontendURL, token)
-	body := fmt.Sprintf(`
-<p>Hi %s,</p>
-<p>Please verify the email address for your technician account:</p>
-<p><a href="%s">Verify Email Address</a></p>
-<p>This link expires in 24 hours.</p>`, fullName, verifyURL)
+
+	body := template.HTML(fmt.Sprintf(
+		`<p>Hi %s,</p><p>Please verify the email address for your technician account:</p>`,
+		fullName,
+	))
+
+	html, err := email.Render(email.TemplateData{
+		Title:        "Verify Your Email Address",
+		Subtitle:     "Confirm the email address for your technician account",
+		Body:         body,
+		InfoNote:     "This link expires in 24 hours.",
+		CTALabel:     "Verify Email Address",
+		CTAURL:       verifyURL,
+		AssetBaseURL: s.srv.FrontendURL,
+	})
+	if err != nil {
+		s.logger.Error("failed to render email verification template", zap.Error(err))
+		return
+	}
+
 	go func() {
-		if err := s.mailer.Send([]string{emailAddr}, "Verify your email address", body); err != nil {
+		if err := s.mailer.Send([]string{emailAddr}, "Verify your email address", html); err != nil {
 			s.logger.Error("failed to send email verification",
 				zap.String("user_id", userID.String()),
 				zap.Error(err),
@@ -191,21 +250,130 @@ func (s *service) DeleteTechnician(ctx context.Context, ownerID, techID uuid.UUI
 	if err != nil {
 		return err
 	}
-	return s.repo.DeleteTechnician(ctx, techID, shopID)
+	techInfo, err := s.repo.GetTechnician(ctx, techID, shopID)
+	if err != nil {
+		return err
+	}
+	if err := s.repo.DeleteTechnician(ctx, techID, shopID); err != nil {
+		return err
+	}
+
+	if err := s.authSvc.LogoutAll(ctx, techInfo.UserID); err != nil {
+		s.logger.Warn("failed to revoke technician sessions after deactivation",
+			zap.String("user_id", techInfo.UserID.String()), zap.Error(err))
+	}
+	return nil
+}
+
+func (s *service) deleteStoredImage(ctx context.Context, url string) {
+	if url == "" {
+		return
+	}
+	if err := s.store.DeleteByURL(ctx, url); err != nil {
+		s.logger.Warn("failed to delete replaced image from storage", zap.String("url", url), zap.Error(err))
+	}
 }
 
 func validateSchedule(entries []ScheduleInput) error {
+	seen := make(map[int16]bool, len(entries))
 	for _, e := range entries {
-		if e.DayOfWeek < 0 || e.DayOfWeek > 6 {
-			return &ValidationError{Msg: fmt.Sprintf("day_of_week %d must be 0 (Sun) to 6 (Sat)", e.DayOfWeek)}
+		if err := validation.ValidateDayOfWeek(e.DayOfWeek); err != nil {
+			return err
 		}
-		if !e.IsOff {
-			if e.StartTime == "" || e.EndTime == "" {
-				return &ValidationError{Msg: fmt.Sprintf("start_time and end_time are required for day %d", e.DayOfWeek)}
-			}
-			if e.StartTime >= e.EndTime {
-				return &ValidationError{Msg: fmt.Sprintf("start_time must be before end_time for day %d", e.DayOfWeek)}
-			}
+		if seen[e.DayOfWeek] {
+			return &validation.ValidationError{Message: fmt.Sprintf("day of week %d is duplicated", e.DayOfWeek)}
+		}
+		seen[e.DayOfWeek] = true
+
+		if e.IsOff {
+			continue
+		}
+		if err := validation.ValidateTimeRangeLabeled(e.StartTime, e.EndTime, "start time", "end time"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateTechnicianFields(input *CreateTechnicianInput) error {
+	fullName, err := validation.ValidateFullName(input.FullName)
+	if err != nil {
+		return err
+	}
+	input.FullName = fullName
+
+	username, err := validation.ValidateUsername(input.Username)
+	if err != nil {
+		return err
+	}
+	input.Username = username
+
+	phoneNumber, err := validation.ValidatePhoneNumber(input.PhoneNumber)
+	if err != nil {
+		return err
+	}
+	input.PhoneNumber = phoneNumber
+
+	profileImageURL, err := validation.ValidateImageURL(input.ProfileImageURL)
+	if err != nil {
+		return err
+	}
+	input.ProfileImageURL = profileImageURL
+
+	if input.Email != "" {
+		emailAddr, err := validation.ValidateEmail(input.Email)
+		if err != nil {
+			return err
+		}
+		input.Email = emailAddr
+	}
+
+	if err := validation.ValidatePassword(input.Password); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func validateOptionalTechnicianFields(input *PatchTechnicianInput) error {
+	if input.FullName != nil {
+		v, err := validation.ValidateFullName(*input.FullName)
+		if err != nil {
+			return err
+		}
+		input.FullName = &v
+	}
+	if input.Username != nil {
+		v, err := validation.ValidateUsername(*input.Username)
+		if err != nil {
+			return err
+		}
+		input.Username = &v
+	}
+	if input.PhoneNumber != nil {
+		v, err := validation.ValidatePhoneNumber(*input.PhoneNumber)
+		if err != nil {
+			return err
+		}
+		input.PhoneNumber = &v
+	}
+	if input.ProfileImageURL != nil {
+		v, err := validation.ValidateImageURL(*input.ProfileImageURL)
+		if err != nil {
+			return err
+		}
+		input.ProfileImageURL = &v
+	}
+	if input.Email != nil && *input.Email != "" {
+		v, err := validation.ValidateEmail(*input.Email)
+		if err != nil {
+			return err
+		}
+		input.Email = &v
+	}
+	if input.Password != nil {
+		if err := validation.ValidatePassword(*input.Password); err != nil {
+			return err
 		}
 	}
 	return nil

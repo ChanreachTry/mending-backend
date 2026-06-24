@@ -196,7 +196,7 @@ type ContactType string
 const (
 	ContactTypePhone ContactType = "phone"
 	ContactTypeEmail ContactType = "email"
-	ContactTypeUrl   ContactType = "url"
+	ContactTypeLink  ContactType = "link"
 )
 
 func (e *ContactType) Scan(src interface{}) error {
@@ -450,7 +450,7 @@ func (ns NullServiceMode) Value() (driver.Value, error) {
 type ServiceType string
 
 const (
-	ServiceTypeStandard   ServiceType = "standard"
+	ServiceTypeRepair     ServiceType = "repair"
 	ServiceTypeDiagnostic ServiceType = "diagnostic"
 )
 
@@ -549,11 +549,14 @@ type Booking struct {
 	ShopID                 uuid.UUID     `json:"shop_id"`
 	Type                   BookingType   `json:"type"`
 	Status                 BookingStatus `json:"status"`
+	CustomerNote           pgtype.Text   `json:"customer_note"`
+	PhoneNumber            string        `json:"phone_number"`
 	ScheduledTime          time.Time     `json:"scheduled_time"`
 	TotalEstimatedDuration int32         `json:"total_estimated_duration"`
 	AddressLine            pgtype.Text   `json:"address_line"`
 	Location               interface{}   `json:"location"`
 	CancellationReason     pgtype.Text   `json:"cancellation_reason"`
+	RejectionReason        pgtype.Text   `json:"rejection_reason"`
 	CreatedAt              time.Time     `json:"created_at"`
 	UpdatedAt              time.Time     `json:"updated_at"`
 }
@@ -583,7 +586,6 @@ type BookingService struct {
 	ServiceType       ServiceType          `json:"service_type"`
 	Quantity          int32                `json:"quantity"`
 	EstimatedDuration int32                `json:"estimated_duration"`
-	CustomerNote      pgtype.Text          `json:"customer_note"`
 	Status            BookingServiceStatus `json:"status"`
 	IsAddon           bool                 `json:"is_addon"`
 	AddedAt           time.Time            `json:"added_at"`
@@ -656,12 +658,11 @@ type RepairReport struct {
 }
 
 type RepairReportImage struct {
-	ID               uuid.UUID   `json:"id"`
-	RepairReportID   uuid.UUID   `json:"repair_report_id"`
-	BookingServiceID uuid.UUID   `json:"booking_service_id"`
-	ImageUrl         string      `json:"image_url"`
-	Description      pgtype.Text `json:"description"`
-	UploadedAt       time.Time   `json:"uploaded_at"`
+	ID               uuid.UUID `json:"id"`
+	RepairReportID   uuid.UUID `json:"repair_report_id"`
+	BookingServiceID uuid.UUID `json:"booking_service_id"`
+	ImageUrl         string    `json:"image_url"`
+	UploadedAt       time.Time `json:"uploaded_at"`
 }
 
 type RescheduleRequest struct {
@@ -678,14 +679,15 @@ type RescheduleRequest struct {
 }
 
 type Review struct {
-	ID         uuid.UUID   `json:"id"`
-	BookingID  pgtype.UUID `json:"booking_id"`
-	ShopID     uuid.UUID   `json:"shop_id"`
-	ReviewerID pgtype.UUID `json:"reviewer_id"`
-	Rating     int16       `json:"rating"`
-	Comment    pgtype.Text `json:"comment"`
-	CreatedAt  time.Time   `json:"created_at"`
-	UpdatedAt  time.Time   `json:"updated_at"`
+	ID          uuid.UUID   `json:"id"`
+	BookingID   pgtype.UUID `json:"booking_id"`
+	ShopID      uuid.UUID   `json:"shop_id"`
+	ReviewerID  pgtype.UUID `json:"reviewer_id"`
+	Rating      int16       `json:"rating"`
+	Comment     pgtype.Text `json:"comment"`
+	CreatedAt   time.Time   `json:"created_at"`
+	UpdatedAt   time.Time   `json:"updated_at"`
+	IsAnonymous bool        `json:"is_anonymous"`
 }
 
 type ReviewImage struct {
@@ -738,9 +740,9 @@ type Shop struct {
 	ID              uuid.UUID      `json:"id"`
 	OwnerID         uuid.UUID      `json:"owner_id"`
 	Name            string         `json:"name"`
-	Description     pgtype.Text    `json:"description"`
-	ProfileImageUrl pgtype.Text    `json:"profile_image_url"`
-	CoverImageUrl   pgtype.Text    `json:"cover_image_url"`
+	Description     string         `json:"description"`
+	ProfileImageUrl string         `json:"profile_image_url"`
+	CoverImageUrl   string         `json:"cover_image_url"`
 	AddressLine     string         `json:"address_line"`
 	Location        interface{}    `json:"location"`
 	Status          ShopStatus     `json:"status"`

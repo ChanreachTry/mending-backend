@@ -15,14 +15,18 @@ import (
 )
 
 type Server struct {
-	server *http.Server
-	cfg    *config.Config
-	logger *zap.Logger
+	server         *http.Server
+	cfg            *config.Config
+	logger         *zap.Logger
+	shutdownCancel context.CancelFunc
 }
 
 func NewServer(cfg *config.Config, database *db.DB, logger *zap.Logger) (*Server, error) {
-	router, err := NewRouter(cfg, database, logger)
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+
+	router, err := NewRouter(cfg, database, logger, shutdownCtx)
 	if err != nil {
+		shutdownCancel()
 		return nil, fmt.Errorf("create router: %w", err)
 	}
 
@@ -34,8 +38,9 @@ func NewServer(cfg *config.Config, database *db.DB, logger *zap.Logger) (*Server
 			WriteTimeout: cfg.Server.WriteTimeout,
 			IdleTimeout:  cfg.Server.IdleTimeout,
 		},
-		cfg:    cfg,
-		logger: logger,
+		cfg:            cfg,
+		logger:         logger,
+		shutdownCancel: shutdownCancel,
 	}, nil
 }
 
@@ -68,6 +73,8 @@ func (s *Server) startHTTPServer(errCh chan<- error) {
 }
 
 func (s *Server) shutdown() error {
+	s.shutdownCancel()
+
 	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.Server.ShutdownTimeout)
 	defer cancel()
 
@@ -75,6 +82,10 @@ func (s *Server) shutdown() error {
 
 	if err := s.server.Shutdown(ctx); err != nil {
 		_ = s.server.Close()
+		if err == context.DeadlineExceeded {
+			s.logger.Warn("server shutdown deadline exceeded; forced close completed")
+			return nil
+		}
 		return fmt.Errorf("server shutdown: %w", err)
 	}
 

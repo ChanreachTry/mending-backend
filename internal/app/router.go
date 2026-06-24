@@ -39,11 +39,12 @@ func (a shopStateAdapter) GetOwnerShopState(ctx context.Context, ownerID uuid.UU
 }
 
 type Router struct {
-	engine *gin.Engine
-	logger *zap.Logger
+	engine      *gin.Engine
+	logger      *zap.Logger
+	shutdownCtx context.Context
 }
 
-func NewRouter(cfg *config.Config, database *db.DB, logger *zap.Logger) (*Router, error) {
+func NewRouter(cfg *config.Config, database *db.DB, logger *zap.Logger, shutdownCtx context.Context) (*Router, error) {
 	switch cfg.Server.Env {
 	case "production":
 		gin.SetMode(gin.ReleaseMode)
@@ -58,7 +59,7 @@ func NewRouter(cfg *config.Config, database *db.DB, logger *zap.Logger) (*Router
 	engine.Use(middleware.RequestLogger(logger))
 	engine.Use(middleware.CORS(&cfg.Server))
 
-	r := &Router{engine: engine, logger: logger}
+	r := &Router{engine: engine, logger: logger, shutdownCtx: shutdownCtx}
 	if err := r.registerRoutes(cfg, database); err != nil {
 		return nil, err
 	}
@@ -104,14 +105,14 @@ func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
 
 	shopGrp := api.Group("/shop")
 	shop.RegisterRoutes(shopGrp, database, authSvc, hub, mailer, &cfg.Server, store, r.logger, requireAuth)
-	technician.RegisterRoutes(shopGrp, database, cfg, mailer, r.logger, requireAuth)
-	booking.RegisterRoutes(api, shopGrp, database, hub, mailer, r.logger, requireAuth)
-	task.RegisterRoutes(api, database, hub, r.logger, requireAuth)
-	invoice.RegisterRoutes(api, database, r.logger, requireAuth)
-	review.RegisterRoutes(api, database, store, r.logger, requireAuth)
-	admin.RegisterRoutes(api.Group("/admin"), database, hub, mailer, r.logger, requireAuth)
-	notification.RegisterRoutes(api.Group("/notifications"), hub, queries, r.logger, requireAuth)
-	profile.RegisterRoutes(api.Group("/profile"), queries, cfg, mailer, store, r.logger, requireAuth)
+	technician.RegisterRoutes(shopGrp, database, cfg, authSvc, mailer, store, r.logger, requireAuth)
+	booking.RegisterRoutes(api, shopGrp, database, hub, mailer, &cfg.Server, store, r.logger, requireAuth)
+	task.RegisterRoutes(api, database, hub, store, r.logger, requireAuth)
+	invoice.RegisterRoutes(api, database, hub, mailer, &cfg.Server, r.logger, requireAuth)
+	review.RegisterRoutes(api, database, store, hub, r.logger, requireAuth)
+	admin.RegisterRoutes(api.Group("/admin"), database, hub, mailer, &cfg.Server, r.logger, requireAuth)
+	notification.RegisterRoutes(api.Group("/notifications"), hub, queries, r.logger, requireAuth, r.shutdownCtx)
+	profile.RegisterRoutes(api.Group("/profile"), queries, cfg, authSvc, mailer, store, r.logger, requireAuth)
 
 	uploadHandler := upload.NewHandler(store, r.logger)
 	api.POST("/upload", requireAuth, uploadHandler.UploadImage)

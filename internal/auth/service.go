@@ -11,10 +11,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/ChanreachTry/mending-backend/internal/auth/provider"
 	"github.com/ChanreachTry/mending-backend/internal/config"
+	"github.com/ChanreachTry/mending-backend/internal/storage"
 	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
 
@@ -37,10 +39,24 @@ type service struct {
 	repo     Repository
 	registry *provider.Registry
 	cfg      *config.AuthConfig
+	store    storage.Storage
+	logger   *zap.Logger
 }
 
-func NewService(repo Repository, registry *provider.Registry, cfg *config.AuthConfig) Service {
-	return &service{repo: repo, registry: registry, cfg: cfg}
+func NewService(repo Repository, registry *provider.Registry, cfg *config.AuthConfig, store storage.Storage, logger *zap.Logger) Service {
+	return &service{repo: repo, registry: registry, cfg: cfg, store: store, logger: logger}
+}
+
+// deleteStoredImage best-effort deletes a previously stored image after it
+// has been successfully replaced. Failures are logged, not returned, since
+// the replacement itself already succeeded.
+func (s *service) deleteStoredImage(ctx context.Context, url string) {
+	if url == "" {
+		return
+	}
+	if err := s.store.DeleteByURL(ctx, url); err != nil {
+		s.logger.Warn("failed to delete replaced image from storage", zap.String("url", url), zap.Error(err))
+	}
 }
 
 func (s *service) GoogleAuthURL(state string) (string, error) {
@@ -201,13 +217,16 @@ func (s *service) CompleteProfile(ctx context.Context, input CompleteProfileInpu
 	if err != nil {
 		return nil, err
 	}
-	lat, lng, err := validation.ValidateCoordinates(input.AddressLatitude, input.AddressLongitude)
+	lat, lng, err := validation.ValidateStringCoordinates(input.AddressLatitude, input.AddressLongitude)
 	if err != nil {
 		return nil, err
 	}
 	profileImageURL := input.ProfileImageURL
+	var oldProfileImageURL string
 	if profileImageURL == "" {
 		profileImageURL = current.ProfileImageURL
+	} else {
+		oldProfileImageURL = current.ProfileImageURL
 	}
 
 	user, err := s.repo.CompleteCustomerProfile(ctx, CompleteCustomerProfileParams{
@@ -225,6 +244,7 @@ func (s *service) CompleteProfile(ctx context.Context, input CompleteProfileInpu
 	if err != nil {
 		return nil, fmt.Errorf("complete profile: %w", err)
 	}
+	s.deleteStoredImage(ctx, oldProfileImageURL)
 
 	accessToken, err := GenerateAccessToken(
 		s.cfg.JWTSecret,
@@ -233,7 +253,6 @@ func (s *service) CompleteProfile(ctx context.Context, input CompleteProfileInpu
 		user.Email,
 		input.ActiveRole,
 		user.IsProfileComplete,
-		false,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("generate access token: %w", err)
@@ -262,14 +281,6 @@ func (s *service) RefreshAccessToken(ctx context.Context, rawRefreshToken string
 		return nil, fmt.Errorf("parse refresh token: %w", err)
 	}
 
-	var hasShop bool
-	if refreshClaims.Role == "shop_owner" {
-		hasShop, err = s.repo.HasShop(ctx, result.User.ID)
-		if err != nil {
-			return nil, fmt.Errorf("check has shop: %w", err)
-		}
-	}
-
 	accessToken, err := GenerateAccessToken(
 		s.cfg.JWTSecret,
 		s.cfg.AccessTokenTTL,
@@ -277,7 +288,6 @@ func (s *service) RefreshAccessToken(ctx context.Context, rawRefreshToken string
 		result.User.Email,
 		refreshClaims.Role,
 		result.User.IsProfileComplete,
-		hasShop,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("generate access token: %w", err)
@@ -349,7 +359,6 @@ func (s *service) issueTokens(ctx context.Context, user *User, role string) (*Ca
 		user.Email,
 		role,
 		user.IsProfileComplete,
-		hasShop,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("generate access token: %w", err)

@@ -3,10 +3,12 @@ package admin
 import (
 	"context"
 	"fmt"
+	"html/template"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/email"
 	"github.com/ChanreachTry/mending-backend/internal/notification"
 )
@@ -22,11 +24,12 @@ type service struct {
 	repo   Repository
 	hub    *notification.Hub
 	mailer *email.Mailer
+	srv    *config.ServerConfig
 	logger *zap.Logger
 }
 
-func NewService(repo Repository, hub *notification.Hub, mailer *email.Mailer, logger *zap.Logger) Service {
-	return &service{repo: repo, hub: hub, mailer: mailer, logger: logger}
+func NewService(repo Repository, hub *notification.Hub, mailer *email.Mailer, srv *config.ServerConfig, logger *zap.Logger) Service {
+	return &service{repo: repo, hub: hub, mailer: mailer, srv: srv, logger: logger}
 }
 
 func (s *service) ListRegistrations(ctx context.Context, status string, limit, offset int) ([]RegistrationListItem, int64, error) {
@@ -80,25 +83,49 @@ func (s *service) RejectRegistration(ctx context.Context, input ReviewInput) err
 }
 
 func (s *service) sendOwnerEmail(data *ReviewNotifyData, approved bool, reason string) {
-	var subject, body string
+	var (
+		subject, title, subtitle, ctaLabel, ctaURL string
+		body, infoNote                             template.HTML
+	)
 	if approved {
 		subject = fmt.Sprintf("Your shop '%s' has been approved", data.ShopName)
-		body = fmt.Sprintf(`
+		title = "Shop Registration Approved"
+		subtitle = data.ShopName + " is now live on Mending"
+		body = template.HTML(fmt.Sprintf(`
 <p>Congratulations, %s!</p>
-<p>Your shop registration for <strong>%s</strong> has been approved.</p>
-<p>You can now log in and start managing your shop.</p>`,
-			data.OwnerName, data.ShopName)
+<p>Your shop registration for <strong>%s</strong> has been approved. You can now log in and start managing your shop.</p>`,
+			data.OwnerName, data.ShopName))
+		ctaLabel = "Go to Shop Dashboard"
+		ctaURL = s.srv.FrontendURL + "/shop-owner"
 	} else {
 		subject = fmt.Sprintf("Your shop '%s' registration was not approved", data.ShopName)
-		body = fmt.Sprintf(`
+		title = "Registration Not Approved"
+		subtitle = data.ShopName
+		body = template.HTML(fmt.Sprintf(`
 <p>Dear %s,</p>
 <p>Your shop registration for <strong>%s</strong> has not been approved at this time.</p>
-<p><strong>Reason:</strong> %s</p>
-<p>You may review the feedback and submit a new registration request once you have addressed the issues.</p>`,
-			data.OwnerName, data.ShopName, reason)
+<p>You may review the feedback below and submit a new registration request once you have addressed the issues.</p>`,
+			data.OwnerName, data.ShopName))
+		infoNote = template.HTML(fmt.Sprintf(`<strong>Reason:</strong> %s`, reason))
+		ctaLabel = "View Status & Resubmit"
+		ctaURL = s.srv.FrontendURL + "/shop-owner/onboarding/status"
 	}
 
-	if err := s.mailer.Send([]string{data.OwnerEmail}, subject, body); err != nil {
+	html, err := email.Render(email.TemplateData{
+		Title:        title,
+		Subtitle:     subtitle,
+		Body:         body,
+		InfoNote:     infoNote,
+		CTALabel:     ctaLabel,
+		CTAURL:       ctaURL,
+		AssetBaseURL: s.srv.FrontendURL,
+	})
+	if err != nil {
+		s.logger.Error("failed to render owner review email", zap.Error(err))
+		return
+	}
+
+	if err := s.mailer.Send([]string{data.OwnerEmail}, subject, html); err != nil {
 		s.logger.Error("failed to send owner review email",
 			zap.String("owner_id", data.OwnerID.String()),
 			zap.Error(err),

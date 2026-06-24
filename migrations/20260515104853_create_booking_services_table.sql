@@ -10,7 +10,6 @@ CREATE TABLE booking_services (
   service_type          service_type              NOT NULL,
   quantity              INTEGER                   NOT NULL DEFAULT 1,
   estimated_duration    INTEGER                   NOT NULL,
-  customer_note         TEXT,
   status                booking_service_status    NOT NULL DEFAULT 'pending',
   is_addon              BOOLEAN                   NOT NULL DEFAULT FALSE,
   added_at              TIMESTAMPTZ               NOT NULL DEFAULT now(),

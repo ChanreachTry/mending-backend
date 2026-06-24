@@ -6,6 +6,7 @@ import (
 
 	"github.com/ChanreachTry/mending-backend/internal/db"
 	"github.com/ChanreachTry/mending-backend/internal/middleware"
+	"github.com/ChanreachTry/mending-backend/internal/notification"
 	"github.com/ChanreachTry/mending-backend/internal/storage"
 )
 
@@ -14,12 +15,13 @@ func RegisterRoutes(
 	api *gin.RouterGroup,
 	database *db.DB,
 	store storage.Storage,
+	hub *notification.Hub,
 	logger *zap.Logger,
 	requireAuth gin.HandlerFunc,
 ) {
 	repo := NewRepository(database.Pool())
-	svc := NewService(repo, store, logger)
-	h := NewHandler(svc, logger)
+	svc := NewService(repo, store, hub, logger)
+	h := NewHandler(svc, store, logger)
 
 	// Public — anyone can browse shop reviews.
 	api.GET("/shops/:shopId/reviews", h.listShopReviews)
@@ -39,8 +41,6 @@ func RegisterRoutes(
 	customer.POST("", h.createReview)
 	customer.PATCH("", h.updateReview)
 	customer.DELETE("", h.deleteReview)
-	customer.POST("/images", h.addImage)
-	customer.DELETE("/images/:image_id", h.deleteImage)
 
 	// Owner — reply to a review on their shop.
 	owner := api.Group("/bookings/:id/review/reply",

@@ -5,6 +5,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/ChanreachTry/mending-backend/internal/auth"
+	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/db"
 	"github.com/ChanreachTry/mending-backend/internal/email"
 	"github.com/ChanreachTry/mending-backend/internal/middleware"
@@ -18,12 +19,13 @@ func RegisterRoutes(
 	authSvc auth.Service,
 	hub *notification.Hub,
 	mailer *email.Mailer,
+	srv *config.ServerConfig,
 	store storage.Storage,
 	logger *zap.Logger,
 	requireAuth gin.HandlerFunc,
 ) {
 	repo := NewRepository(database.Pool())
-	svc := NewService(repo, authSvc, hub, mailer, logger)
+	svc := NewService(repo, authSvc, hub, mailer, srv, store, logger)
 	h := NewHandler(svc, store, logger)
 
 	rg.GET("/categories", h.listCategories)
@@ -45,4 +47,12 @@ func RegisterRoutes(
 	services.GET("", h.listServices)
 	services.PATCH("/:id", h.updateService)
 	services.DELETE("/:id", h.deleteService)
+
+	// Mounted under /shop (this group), not /bookings — resolves at
+	// GET /api/v1/shop/bookings/:id/services.
+	rg.GET("/bookings/:id/services",
+		requireAuth,
+		middleware.RequireRole("technician"),
+		h.listServicesForTechnicianBooking,
+	)
 }

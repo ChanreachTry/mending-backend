@@ -1,18 +1,19 @@
 -- +goose Up
-CREATE SEQUENCE bookings_code_seq START 1;
-
 CREATE TABLE bookings (
   id                          UUID                      PRIMARY KEY DEFAULT uuidv7(),
-  code                        VARCHAR(20)               NOT NULL UNIQUE DEFAULT 'BK-' || TO_CHAR(NOW(), 'YYYYMMDD') || '-' || LPAD(nextval('bookings_code_seq')::text, 4, '0'),
+  code                        VARCHAR(24)               NOT NULL UNIQUE,
   customer_id                 UUID                      NOT NULL,
   shop_id                     UUID                      NOT NULL,
   type                        booking_type              NOT NULL,
   status                      booking_status            NOT NULL DEFAULT 'pending',
+  customer_note               TEXT,
+  phone_number                VARCHAR(20)               NOT NULL,
   scheduled_time              TIMESTAMPTZ               NOT NULL,
-  total_estimated_duration    INTEGER             NOT NULL,
+  total_estimated_duration    INTEGER                   NOT NULL,
   address_line                TEXT,
   location                    GEOGRAPHY(POINT, 4326),
   cancellation_reason         TEXT,
+  rejection_reason            TEXT,
   created_at                  TIMESTAMPTZ               NOT NULL DEFAULT now(),
   updated_at                  TIMESTAMPTZ               NOT NULL DEFAULT now(),
 
@@ -37,4 +38,3 @@ EXECUTE FUNCTION update_updated_at_column();
 
 -- +goose Down
 DROP TABLE bookings;
-DROP SEQUENCE bookings_code_seq;

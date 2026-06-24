@@ -17,24 +17,28 @@ import (
 )
 
 type Repository interface {
-	GetUserByID(ctx context.Context, id uuid.UUID) (sqlc.User, error)
+	GetUserByID(ctx context.Context, id uuid.UUID) (OwnerInfo, error)
 	GetOwnerShopState(ctx context.Context, ownerID uuid.UUID) (OwnerShopState, error)
 	GetMyShop(ctx context.Context, ownerID uuid.UUID) (*MyShop, error)
+
+	RegisterShop(ctx context.Context, input RegisterShopInput, categoryIDs []uuid.UUID) (RegistrationResult, error)
+	RetryRegistration(ctx context.Context, input RegisterShopInput, categoryIDs []uuid.UUID) (RegistrationResult, error)
 	GetMyRegistration(ctx context.Context, ownerID uuid.UUID) (*MyRegistration, error)
+
 	GetShopProfile(ctx context.Context, ownerID uuid.UUID) (*ShopProfile, error)
-	RegisterShop(ctx context.Context, input RegisterShopInput) (RegistrationResult, error)
-	ReRegisterShop(ctx context.Context, shopID, userID uuid.UUID) (RegistrationResult, error)
-	UpdateShopProfile(ctx context.Context, input UpdateShopInput) error
+	UpdateShopProfile(ctx context.Context, input UpdateShopProfileInput, categoryIDs []uuid.UUID) error
+
 	ListCategories(ctx context.Context) ([]Category, error)
 
-	// customer-facing
 	GetPublicShopProfile(ctx context.Context, shopID uuid.UUID) (*ShopProfile, error)
-	DiscoverShops(ctx context.Context) ([]ShopSummaryItem, error)
+	ShopHasActiveTechnician(ctx context.Context, shopID uuid.UUID) (bool, error)
+	DiscoverShops(ctx context.Context, input DiscoverShopsInput) (*DiscoverShopsResult, error)
 
-	// service management
+	GetShopServiceConstraints(ctx context.Context, shopID uuid.UUID) (ServiceConstraints, error)
 	CreateService(ctx context.Context, input CreateServiceInput) (*ServiceItem, error)
 	GetService(ctx context.Context, serviceID, shopID uuid.UUID) (*ServiceItem, error)
 	ListShopServices(ctx context.Context, shopID uuid.UUID) ([]ServiceItem, error)
+	ListServicesForTechnicianBooking(ctx context.Context, technicianUserID, bookingID uuid.UUID) ([]ServiceItem, error)
 	UpdateService(ctx context.Context, input UpdateServiceInput) error
 	DeleteService(ctx context.Context, serviceID, shopID uuid.UUID) error
 }
@@ -47,292 +51,192 @@ func NewRepository(pool *pgxpool.Pool) Repository {
 	return &repository{pool: pool}
 }
 
-func (r *repository) GetUserByID(ctx context.Context, id uuid.UUID) (sqlc.User, error) {
-	return sqlc.New(r.pool).GetUserByID(ctx, id)
+func (r *repository) GetUserByID(ctx context.Context, id uuid.UUID) (OwnerInfo, error) {
+	u, err := sqlc.New(r.pool).GetUserByID(ctx, id)
+	if err != nil {
+		return OwnerInfo{}, err
+	}
+	return OwnerInfo{
+		FullName:        u.FullName,
+		ProfileImageURL: u.ProfileImageUrl.String,
+	}, nil
 }
 
 func (r *repository) GetOwnerShopState(ctx context.Context, ownerID uuid.UUID) (OwnerShopState, error) {
-	var state OwnerShopState
-	err := r.pool.QueryRow(ctx,
-		"SELECT id, status::text FROM shops WHERE owner_id = $1",
-		ownerID,
-	).Scan(&state.ShopID, &state.ShopStatus)
+	row, err := sqlc.New(r.pool).GetOwnerShopState(ctx, ownerID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return OwnerShopState{HasShop: false}, nil
 		}
 		return OwnerShopState{}, fmt.Errorf("get owner shop state: %w", err)
 	}
-	state.HasShop = true
-	return state, nil
+	return OwnerShopState{HasShop: true, ShopID: row.ID, ShopStatus: row.Status}, nil
 }
 
 func (r *repository) GetMyShop(ctx context.Context, ownerID uuid.UUID) (*MyShop, error) {
-	var s MyShop
-	err := r.pool.QueryRow(ctx, `
-		SELECT s.id, s.name, s.status::text, sr.id, sr.status::text
-		FROM shops s
-		JOIN shop_registrations sr ON sr.shop_id = s.id
-		WHERE s.owner_id = $1
-		ORDER BY sr.submitted_at DESC
-		LIMIT 1
-	`, ownerID).Scan(&s.ID, &s.Name, &s.Status, &s.RegistrationID, &s.RegistrationStatus)
+	row, err := sqlc.New(r.pool).GetMyShop(ctx, ownerID)
 	if err != nil {
 		return nil, err
 	}
-	return &s, nil
+	return &MyShop{
+		ID:                 row.ID,
+		Name:               row.Name,
+		Status:             row.Status,
+		RegistrationID:     row.RegistrationID,
+		RegistrationStatus: row.RegistrationStatus,
+	}, nil
 }
 
 func (r *repository) GetMyRegistration(ctx context.Context, ownerID uuid.UUID) (*MyRegistration, error) {
-	var m MyRegistration
-	var reviewedAt pgtype.Timestamptz
-	err := r.pool.QueryRow(ctx, `
-		SELECT
-			s.id, s.name, s.status::text,
-			COALESCE(s.description, ''), s.address_line, s.service_mode::text,
-			COALESCE(s.profile_image_url, ''), COALESCE(s.cover_image_url, ''),
-			sr.id, sr.status::text, COALESCE(sr.rejection_reason, ''),
-			sr.submitted_at, sr.reviewed_at
-		FROM shops s
-		JOIN shop_registrations sr ON sr.shop_id = s.id
-		WHERE s.owner_id = $1
-		ORDER BY sr.submitted_at DESC
-		LIMIT 1
-	`, ownerID).Scan(
-		&m.ShopID, &m.ShopName, &m.ShopStatus,
-		&m.Description, &m.AddressLine, &m.ServiceMode,
-		&m.ProfileImageURL, &m.CoverImageURL,
-		&m.RegistrationID, &m.RegistrationStatus, &m.RejectionReason,
-		&m.SubmittedAt, &reviewedAt,
-	)
+	row, err := sqlc.New(r.pool).GetMyRegistration(ctx, ownerID)
 	if err != nil {
 		return nil, err
 	}
-	if reviewedAt.Valid {
-		t := reviewedAt.Time.UTC()
+	m := MyRegistration{
+		ShopID:             row.ID,
+		ShopName:           row.Name,
+		ShopStatus:         row.Status,
+		Description:        row.Description,
+		AddressLine:        row.AddressLine,
+		ServiceMode:        row.ServiceMode,
+		ProfileImageURL:    row.ProfileImageUrl,
+		CoverImageURL:      row.CoverImageUrl,
+		RegistrationID:     row.RegistrationID,
+		RegistrationStatus: row.RegistrationStatus,
+		RejectionReason:    row.RejectionReason,
+		SubmittedAt:        row.SubmittedAt,
+	}
+	if row.ReviewedAt.Valid {
+		t := row.ReviewedAt.Time.UTC()
 		m.ReviewedAt = &t
 	}
 	return &m, nil
 }
 
 func (r *repository) GetShopProfile(ctx context.Context, ownerID uuid.UUID) (*ShopProfile, error) {
-	var p ShopProfile
-	err := r.pool.QueryRow(ctx, `
-		SELECT
-			s.id, s.name, s.status::text,
-			COALESCE(s.description, ''), s.address_line,
-			COALESCE(ST_X(s.location::geometry), 0)::float8,
-			COALESCE(ST_Y(s.location::geometry), 0)::float8,
-			s.service_mode::text,
-			COALESCE(s.profile_image_url, ''), COALESCE(s.cover_image_url, ''),
-			s.average_rating::float8, s.review_count, s.created_at, s.updated_at
-		FROM shops s
-		WHERE s.owner_id = $1
-	`, ownerID).Scan(
-		&p.ID, &p.Name, &p.Status,
-		&p.Description, &p.AddressLine,
-		&p.Longitude, &p.Latitude,
-		&p.ServiceMode,
-		&p.ProfileImageURL, &p.CoverImageURL,
-		&p.AverageRating, &p.ReviewCount, &p.CreatedAt, &p.UpdatedAt,
-	)
+	row, err := sqlc.New(r.pool).GetShopProfileByOwner(ctx, ownerID)
 	if err != nil {
 		return nil, err
 	}
-
-	// Contacts
-	p.Contacts = []ContactInfo{}
-	contactRows, err := r.pool.Query(ctx, `
-		SELECT id, type::text, COALESCE(label, ''), value, sort_order
-		FROM shop_contacts WHERE shop_id = $1 ORDER BY sort_order
-	`, p.ID)
-	if err != nil {
-		return nil, fmt.Errorf("query contacts: %w", err)
+	p := ShopProfile{
+		ID:              row.ID,
+		Name:            row.Name,
+		Status:          row.Status,
+		Description:     row.Description,
+		AddressLine:     row.AddressLine,
+		Latitude:        row.Latitude,
+		Longitude:       row.Longitude,
+		ServiceMode:     row.ServiceMode,
+		ProfileImageURL: row.ProfileImageUrl,
+		CoverImageURL:   row.CoverImageUrl,
+		AverageRating:   row.AverageRating,
+		ReviewCount:     row.ReviewCount,
+		CreatedAt:       row.CreatedAt,
+		UpdatedAt:       row.UpdatedAt,
 	}
-	defer contactRows.Close()
-	for contactRows.Next() {
-		var c ContactInfo
-		if err := contactRows.Scan(&c.ID, &c.Type, &c.Label, &c.Value, &c.SortOrder); err != nil {
-			return nil, fmt.Errorf("scan contact: %w", err)
-		}
-		p.Contacts = append(p.Contacts, c)
+	if err := r.attachShopProfileExtras(ctx, &p); err != nil {
+		return nil, err
 	}
-	if err := contactRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate contacts: %w", err)
-	}
-
-	// Operating hours
-	p.OperatingHours = []OperatingHourInfo{}
-	hourRows, err := r.pool.Query(ctx, `
-		SELECT id, day_of_week, open_time, close_time, is_closed
-		FROM shop_operating_hours WHERE shop_id = $1 ORDER BY day_of_week
-	`, p.ID)
-	if err != nil {
-		return nil, fmt.Errorf("query operating hours: %w", err)
-	}
-	defer hourRows.Close()
-	for hourRows.Next() {
-		var h OperatingHourInfo
-		var openTime, closeTime pgtype.Time
-		if err := hourRows.Scan(&h.ID, &h.DayOfWeek, &openTime, &closeTime, &h.IsClosed); err != nil {
-			return nil, fmt.Errorf("scan operating hour: %w", err)
-		}
-		h.OpenTime = formatTime(openTime)
-		h.CloseTime = formatTime(closeTime)
-		p.OperatingHours = append(p.OperatingHours, h)
-	}
-	if err := hourRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate operating hours: %w", err)
-	}
-
-	// Categories
-	p.Categories = []Category{}
-	catRows, err := r.pool.Query(ctx, `
-		SELECT c.id, c.name
-		FROM shop_categories sc
-		JOIN categories c ON c.id = sc.category_id
-		WHERE sc.shop_id = $1
-		ORDER BY c.name
-	`, p.ID)
-	if err != nil {
-		return nil, fmt.Errorf("query categories: %w", err)
-	}
-	defer catRows.Close()
-	for catRows.Next() {
-		var cat Category
-		if err := catRows.Scan(&cat.ID, &cat.Name); err != nil {
-			return nil, fmt.Errorf("scan category: %w", err)
-		}
-		p.Categories = append(p.Categories, cat)
-	}
-	if err := catRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate categories: %w", err)
-	}
-
 	return &p, nil
+}
+
+// ShopHasActiveTechnician reports whether a shop has at least one active
+// technician; used to gate booking on the customer-facing shop page.
+func (r *repository) ShopHasActiveTechnician(ctx context.Context, shopID uuid.UUID) (bool, error) {
+	has, err := sqlc.New(r.pool).ShopHasActiveTechnician(ctx, shopID)
+	if err != nil {
+		return false, fmt.Errorf("check shop technicians: %w", err)
+	}
+	return has, nil
 }
 
 func (r *repository) GetPublicShopProfile(ctx context.Context, shopID uuid.UUID) (*ShopProfile, error) {
-	var p ShopProfile
-	err := r.pool.QueryRow(ctx, `
-		SELECT
-			s.id, s.name, s.status::text,
-			COALESCE(s.description, ''), s.address_line,
-			COALESCE(ST_X(s.location::geometry), 0)::float8,
-			COALESCE(ST_Y(s.location::geometry), 0)::float8,
-			s.service_mode::text,
-			COALESCE(s.profile_image_url, ''), COALESCE(s.cover_image_url, ''),
-			s.average_rating::float8, s.review_count, s.created_at, s.updated_at
-		FROM shops s
-		WHERE s.id = $1 AND s.status = 'approved'
-	`, shopID).Scan(
-		&p.ID, &p.Name, &p.Status,
-		&p.Description, &p.AddressLine,
-		&p.Longitude, &p.Latitude,
-		&p.ServiceMode,
-		&p.ProfileImageURL, &p.CoverImageURL,
-		&p.AverageRating, &p.ReviewCount, &p.CreatedAt, &p.UpdatedAt,
-	)
+	row, err := sqlc.New(r.pool).GetShopProfileByID(ctx, shopID)
 	if err != nil {
 		return nil, err
 	}
-
-	p.Contacts = []ContactInfo{}
-	contactRows, err := r.pool.Query(ctx, `
-		SELECT id, type::text, COALESCE(label, ''), value, sort_order
-		FROM shop_contacts WHERE shop_id = $1 ORDER BY sort_order
-	`, p.ID)
-	if err != nil {
-		return nil, fmt.Errorf("query contacts: %w", err)
+	p := ShopProfile{
+		ID:              row.ID,
+		Name:            row.Name,
+		Status:          row.Status,
+		Description:     row.Description,
+		AddressLine:     row.AddressLine,
+		Latitude:        row.Latitude,
+		Longitude:       row.Longitude,
+		ServiceMode:     row.ServiceMode,
+		ProfileImageURL: row.ProfileImageUrl,
+		CoverImageURL:   row.CoverImageUrl,
+		AverageRating:   row.AverageRating,
+		ReviewCount:     row.ReviewCount,
+		CreatedAt:       row.CreatedAt,
+		UpdatedAt:       row.UpdatedAt,
 	}
-	defer contactRows.Close()
-	for contactRows.Next() {
-		var c ContactInfo
-		if err := contactRows.Scan(&c.ID, &c.Type, &c.Label, &c.Value, &c.SortOrder); err != nil {
-			return nil, fmt.Errorf("scan contact: %w", err)
-		}
-		p.Contacts = append(p.Contacts, c)
+	if err := r.attachShopProfileExtras(ctx, &p); err != nil {
+		return nil, err
 	}
-	if err := contactRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate contacts: %w", err)
-	}
-
-	p.OperatingHours = []OperatingHourInfo{}
-	hourRows, err := r.pool.Query(ctx, `
-		SELECT id, day_of_week, open_time, close_time, is_closed
-		FROM shop_operating_hours WHERE shop_id = $1 ORDER BY day_of_week
-	`, p.ID)
-	if err != nil {
-		return nil, fmt.Errorf("query operating hours: %w", err)
-	}
-	defer hourRows.Close()
-	for hourRows.Next() {
-		var h OperatingHourInfo
-		var openTime, closeTime pgtype.Time
-		if err := hourRows.Scan(&h.ID, &h.DayOfWeek, &openTime, &closeTime, &h.IsClosed); err != nil {
-			return nil, fmt.Errorf("scan operating hour: %w", err)
-		}
-		h.OpenTime = formatTime(openTime)
-		h.CloseTime = formatTime(closeTime)
-		p.OperatingHours = append(p.OperatingHours, h)
-	}
-	if err := hourRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate operating hours: %w", err)
-	}
-
-	p.Categories = []Category{}
-	catRows, err := r.pool.Query(ctx, `
-		SELECT c.id, c.name
-		FROM shop_categories sc
-		JOIN categories c ON c.id = sc.category_id
-		WHERE sc.shop_id = $1
-		ORDER BY c.name
-	`, p.ID)
-	if err != nil {
-		return nil, fmt.Errorf("query categories: %w", err)
-	}
-	defer catRows.Close()
-	for catRows.Next() {
-		var cat Category
-		if err := catRows.Scan(&cat.ID, &cat.Name); err != nil {
-			return nil, fmt.Errorf("scan category: %w", err)
-		}
-		p.Categories = append(p.Categories, cat)
-	}
-	if err := catRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate categories: %w", err)
-	}
-
 	return &p, nil
 }
 
-func (r *repository) UpdateShopProfile(ctx context.Context, input UpdateShopInput) error {
+// attachShopProfileExtras loads Contacts, OperatingHours, and Categories for p using p.ID.
+func (r *repository) attachShopProfileExtras(ctx context.Context, p *ShopProfile) error {
+	q := sqlc.New(r.pool)
+
+	contactRows, err := q.ListShopContacts(ctx, p.ID)
+	if err != nil {
+		return fmt.Errorf("list contacts: %w", err)
+	}
+	p.Contacts = make([]ContactInfo, len(contactRows))
+	for i, c := range contactRows {
+		p.Contacts[i] = ContactInfo{ID: c.ID, Type: c.Type, Label: c.Label, Value: c.Value, SortOrder: c.SortOrder}
+	}
+
+	hourRows, err := q.ListShopOperatingHours(ctx, p.ID)
+	if err != nil {
+		return fmt.Errorf("list operating hours: %w", err)
+	}
+	p.OperatingHours = make([]OperatingHourInfo, len(hourRows))
+	for i, h := range hourRows {
+		p.OperatingHours[i] = OperatingHourInfo{
+			ID:        h.ID,
+			DayOfWeek: h.DayOfWeek,
+			IsClosed:  h.IsClosed,
+			OpenTime:  formatTime(h.OpenTime),
+			CloseTime: formatTime(h.CloseTime),
+		}
+	}
+
+	catRows, err := q.GetShopCategories(ctx, p.ID)
+	if err != nil {
+		return fmt.Errorf("list categories: %w", err)
+	}
+	p.Categories = make([]Category, len(catRows))
+	for i, c := range catRows {
+		p.Categories[i] = Category{ID: c.ID, Name: c.Name}
+	}
+
+	return nil
+}
+
+func (r *repository) UpdateShopProfile(ctx context.Context, input UpdateShopProfileInput, categoryIDs []uuid.UUID) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	var shopID uuid.UUID
-	err = tx.QueryRow(ctx, `
-		UPDATE shops SET
-			name              = CASE WHEN $2 <> '' THEN $2             ELSE name              END,
-			description       = CASE WHEN $3 <> '' THEN $3             ELSE description       END,
-			address_line      = CASE WHEN $4 <> '' THEN $4             ELSE address_line       END,
-			location          = CASE WHEN $4 <> '' THEN ST_SetSRID(ST_MakePoint($5::float8, $6::float8), 4326)
-			                                        ELSE location                              END,
-			service_mode      = CASE WHEN $7 <> '' THEN $7::service_mode ELSE service_mode    END,
-			profile_image_url = CASE WHEN $8 <> '' THEN $8             ELSE profile_image_url END,
-			cover_image_url   = CASE WHEN $9 <> '' THEN $9             ELSE cover_image_url   END,
-			updated_at        = NOW()
-		WHERE owner_id = $1
-		RETURNING id
-	`, input.UserID,
-		input.Name, input.Description,
-		input.AddressLine, input.Longitude, input.Latitude,
-		input.ServiceMode,
-		input.ProfileImageURL, input.CoverImageURL,
-	).Scan(&shopID)
+	q := sqlc.New(tx)
+
+	shopID, err := q.PatchShopProfile(ctx, sqlc.PatchShopProfileParams{
+		Name:            input.Name,
+		Description:     input.Description,
+		AddressLine:     input.AddressLine,
+		Longitude:       input.Longitude,
+		Latitude:        input.Latitude,
+		ServiceMode:     input.ServiceMode,
+		ProfileImageUrl: input.ProfileImageURL,
+		CoverImageUrl:   input.CoverImageURL,
+		OwnerID:         input.UserID,
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrShopNotFound
@@ -340,10 +244,8 @@ func (r *repository) UpdateShopProfile(ctx context.Context, input UpdateShopInpu
 		return fmt.Errorf("update shop: %w", err)
 	}
 
-	q := sqlc.New(tx)
-
 	if input.Contacts != nil {
-		if _, err := tx.Exec(ctx, "DELETE FROM shop_contacts WHERE shop_id = $1", shopID); err != nil {
+		if err := q.DeleteShopContacts(ctx, shopID); err != nil {
 			return fmt.Errorf("delete contacts: %w", err)
 		}
 		for _, c := range *input.Contacts {
@@ -360,7 +262,7 @@ func (r *repository) UpdateShopProfile(ctx context.Context, input UpdateShopInpu
 	}
 
 	if input.OperatingHours != nil {
-		if _, err := tx.Exec(ctx, "DELETE FROM shop_operating_hours WHERE shop_id = $1", shopID); err != nil {
+		if err := q.DeleteShopOperatingHours(ctx, shopID); err != nil {
 			return fmt.Errorf("delete operating hours: %w", err)
 		}
 		for _, oh := range *input.OperatingHours {
@@ -387,11 +289,11 @@ func (r *repository) UpdateShopProfile(ctx context.Context, input UpdateShopInpu
 		}
 	}
 
-	if input.CategoryIDs != nil {
-		if _, err := tx.Exec(ctx, "DELETE FROM shop_categories WHERE shop_id = $1", shopID); err != nil {
+	if categoryIDs != nil {
+		if err := q.DeleteShopCategoriesByShop(ctx, shopID); err != nil {
 			return fmt.Errorf("delete categories: %w", err)
 		}
-		for _, catID := range *input.CategoryIDs {
+		for _, catID := range categoryIDs {
 			if err := q.CreateShopCategory(ctx, sqlc.CreateShopCategoryParams{
 				ShopID:     shopID,
 				CategoryID: catID,
@@ -432,7 +334,7 @@ func (r *repository) ListCategories(ctx context.Context) ([]Category, error) {
 	return cats, nil
 }
 
-func (r *repository) RegisterShop(ctx context.Context, input RegisterShopInput) (RegistrationResult, error) {
+func (r *repository) RegisterShop(ctx context.Context, input RegisterShopInput, categoryIDs []uuid.UUID) (RegistrationResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return RegistrationResult{}, fmt.Errorf("begin tx: %w", err)
@@ -441,23 +343,21 @@ func (r *repository) RegisterShop(ctx context.Context, input RegisterShopInput) 
 
 	q := sqlc.New(tx)
 
-	// 1. Complete user profile (sets is_profile_complete = TRUE atomically)
-	if _, err := q.CompleteUserProfile(ctx, sqlc.CompleteUserProfileParams{
+	if err := q.PatchUserProfile(ctx, sqlc.PatchUserProfileParams{
 		ID:              input.UserID,
 		FullName:        strings.TrimSpace(input.FullName),
-		PhoneNumber:     toNullText(input.PhoneNumber),
-		ProfileImageUrl: toNullText(input.ProfileImageURL),
+		PhoneNumber:     input.PhoneNumber,
+		ProfileImageUrl: input.ProfileImageURL,
 	}); err != nil {
-		return RegistrationResult{}, fmt.Errorf("complete user profile: %w", err)
+		return RegistrationResult{}, fmt.Errorf("update owner profile: %w", err)
 	}
 
-	// 2. Create shop
 	shopID, err := q.CreateShop(ctx, sqlc.CreateShopParams{
 		OwnerID:         input.UserID,
 		Name:            input.ShopName,
-		Description:     toNullText(input.Description),
-		ProfileImageUrl: toNullText(input.ShopProfileImageURL),
-		CoverImageUrl:   toNullText(input.CoverImageURL),
+		Description:     input.Description,
+		ProfileImageUrl: input.ShopProfileImageURL,
+		CoverImageUrl:   input.CoverImageURL,
 		AddressLine:     input.AddressLine,
 		Longitude:       input.Longitude,
 		Latitude:        input.Latitude,
@@ -467,7 +367,6 @@ func (r *repository) RegisterShop(ctx context.Context, input RegisterShopInput) 
 		return RegistrationResult{}, fmt.Errorf("create shop: %w", err)
 	}
 
-	// 3. Create contacts
 	for _, contact := range input.Contacts {
 		if err := q.CreateShopContact(ctx, sqlc.CreateShopContactParams{
 			ShopID:      shopID,
@@ -480,8 +379,7 @@ func (r *repository) RegisterShop(ctx context.Context, input RegisterShopInput) 
 		}
 	}
 
-	// 4. Create categories
-	for _, catID := range input.CategoryIDs {
+	for _, catID := range categoryIDs {
 		if err := q.CreateShopCategory(ctx, sqlc.CreateShopCategoryParams{
 			ShopID:     shopID,
 			CategoryID: catID,
@@ -494,7 +392,6 @@ func (r *repository) RegisterShop(ctx context.Context, input RegisterShopInput) 
 		}
 	}
 
-	// 5. Create operating hours
 	for _, oh := range input.OperatingHours {
 		var openTime, closeTime pgtype.Time
 		if !oh.IsClosed {
@@ -518,7 +415,7 @@ func (r *repository) RegisterShop(ctx context.Context, input RegisterShopInput) 
 		}
 	}
 
-	result, err := r.submitRegistration(ctx, tx, q, shopID, input.UserID, input.ShopName, false)
+	result, err := r.submitRegistration(ctx, q, shopID, input.UserID, input.ShopName, false)
 	if err != nil {
 		return RegistrationResult{}, err
 	}
@@ -529,16 +426,7 @@ func (r *repository) RegisterShop(ctx context.Context, input RegisterShopInput) 
 	return result, nil
 }
 
-// ReRegisterShop creates a new shop_registration for an existing rejected shop.
-// It resets the shop status to pending so admins see it as a new submission.
-func (r *repository) ReRegisterShop(ctx context.Context, shopID, userID uuid.UUID) (RegistrationResult, error) {
-	var shopName string
-	if err := r.pool.QueryRow(ctx,
-		"SELECT name FROM shops WHERE id = $1", shopID,
-	).Scan(&shopName); err != nil {
-		return RegistrationResult{}, fmt.Errorf("get shop name: %w", err)
-	}
-
+func (r *repository) RetryRegistration(ctx context.Context, input RegisterShopInput, categoryIDs []uuid.UUID) (RegistrationResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return RegistrationResult{}, fmt.Errorf("begin tx: %w", err)
@@ -547,13 +435,95 @@ func (r *repository) ReRegisterShop(ctx context.Context, shopID, userID uuid.UUI
 
 	q := sqlc.New(tx)
 
-	if _, err := tx.Exec(ctx,
-		"UPDATE shops SET status = 'pending', updated_at = NOW() WHERE id = $1", shopID,
-	); err != nil {
+	shopID, err := q.PatchShopProfile(ctx, sqlc.PatchShopProfileParams{
+		Name:            input.ShopName,
+		Description:     input.Description,
+		AddressLine:     input.AddressLine,
+		Longitude:       input.Longitude,
+		Latitude:        input.Latitude,
+		ServiceMode:     input.ServiceMode,
+		ProfileImageUrl: input.ShopProfileImageURL,
+		CoverImageUrl:   input.CoverImageURL,
+		OwnerID:         input.UserID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RegistrationResult{}, ErrShopNotFound
+		}
+		return RegistrationResult{}, fmt.Errorf("update shop: %w", err)
+	}
+
+	if err := q.DeleteShopContacts(ctx, shopID); err != nil {
+		return RegistrationResult{}, fmt.Errorf("delete contacts: %w", err)
+	}
+	for _, c := range input.Contacts {
+		if err := q.CreateShopContact(ctx, sqlc.CreateShopContactParams{
+			ShopID:      shopID,
+			ContactType: sqlc.ContactType(c.Type),
+			Label:       toNullText(c.Label),
+			Value:       c.Value,
+			SortOrder:   c.SortOrder,
+		}); err != nil {
+			return RegistrationResult{}, fmt.Errorf("create contact: %w", err)
+		}
+	}
+
+	if err := q.DeleteShopOperatingHours(ctx, shopID); err != nil {
+		return RegistrationResult{}, fmt.Errorf("delete operating hours: %w", err)
+	}
+	for _, oh := range input.OperatingHours {
+		var openTime, closeTime pgtype.Time
+		if !oh.IsClosed {
+			openTime, err = parseTime(oh.OpenTime)
+			if err != nil {
+				return RegistrationResult{}, fmt.Errorf("open_time day %d: %w", oh.DayOfWeek, err)
+			}
+			closeTime, err = parseTime(oh.CloseTime)
+			if err != nil {
+				return RegistrationResult{}, fmt.Errorf("close_time day %d: %w", oh.DayOfWeek, err)
+			}
+		}
+		if err := q.CreateShopOperatingHour(ctx, sqlc.CreateShopOperatingHourParams{
+			ShopID:    shopID,
+			DayOfWeek: oh.DayOfWeek,
+			OpenTime:  openTime,
+			CloseTime: closeTime,
+			IsClosed:  oh.IsClosed,
+		}); err != nil {
+			return RegistrationResult{}, fmt.Errorf("create operating hour: %w", err)
+		}
+	}
+
+	if err := q.DeleteShopCategoriesByShop(ctx, shopID); err != nil {
+		return RegistrationResult{}, fmt.Errorf("delete categories: %w", err)
+	}
+	for _, catID := range categoryIDs {
+		if err := q.CreateShopCategory(ctx, sqlc.CreateShopCategoryParams{
+			ShopID:     shopID,
+			CategoryID: catID,
+		}); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+				return RegistrationResult{}, ErrCategoryNotFound
+			}
+			return RegistrationResult{}, fmt.Errorf("create category: %w", err)
+		}
+	}
+
+	if err := q.PatchUserProfile(ctx, sqlc.PatchUserProfileParams{
+		FullName:        input.FullName,
+		PhoneNumber:     input.PhoneNumber,
+		ProfileImageUrl: input.ProfileImageURL,
+		ID:              input.UserID,
+	}); err != nil {
+		return RegistrationResult{}, fmt.Errorf("update owner profile: %w", err)
+	}
+
+	if err := q.ResetShopStatusToPending(ctx, shopID); err != nil {
 		return RegistrationResult{}, fmt.Errorf("reset shop status: %w", err)
 	}
 
-	result, err := r.submitRegistration(ctx, tx, q, shopID, userID, shopName, true)
+	result, err := r.submitRegistration(ctx, q, shopID, input.UserID, input.ShopName, true)
 	if err != nil {
 		return RegistrationResult{}, err
 	}
@@ -564,15 +534,7 @@ func (r *repository) ReRegisterShop(ctx context.Context, shopID, userID uuid.UUI
 	return result, nil
 }
 
-// submitRegistration inserts a shop_registration row and per-admin notifications inside an open tx.
-func (r *repository) submitRegistration(
-	ctx context.Context,
-	tx pgx.Tx,
-	q *sqlc.Queries,
-	shopID, userID uuid.UUID,
-	shopName string,
-	resubmission bool,
-) (RegistrationResult, error) {
+func (r *repository) submitRegistration(ctx context.Context, q *sqlc.Queries, shopID, userID uuid.UUID, shopName string, resubmission bool) (RegistrationResult, error) {
 	reg, err := q.CreateShopRegistration(ctx, sqlc.CreateShopRegistrationParams{
 		ShopID:      shopID,
 		SubmitterID: userID,
@@ -617,6 +579,26 @@ func (r *repository) submitRegistration(
 		ShopName:       shopName,
 		AdminUsers:     adminUsers,
 	}, nil
+}
+
+func (r *repository) GetShopServiceConstraints(ctx context.Context, shopID uuid.UUID) (ServiceConstraints, error) {
+	q := sqlc.New(r.pool)
+
+	serviceMode, err := q.GetShopServiceMode(ctx, shopID)
+	if err != nil {
+		return ServiceConstraints{}, fmt.Errorf("get shop service mode: %w", err)
+	}
+
+	catRows, err := q.GetShopCategories(ctx, shopID)
+	if err != nil {
+		return ServiceConstraints{}, fmt.Errorf("get shop categories: %w", err)
+	}
+	categoryIDs := make([]uuid.UUID, len(catRows))
+	for i, c := range catRows {
+		categoryIDs[i] = c.ID
+	}
+
+	return ServiceConstraints{ServiceMode: serviceMode, CategoryIDs: categoryIDs}, nil
 }
 
 func (r *repository) CreateService(ctx context.Context, input CreateServiceInput) (*ServiceItem, error) {
@@ -669,6 +651,29 @@ func (r *repository) ListShopServices(ctx context.Context, shopID uuid.UUID) ([]
 	return items, nil
 }
 
+// ListServicesForTechnicianBooking resolves the shop behind bookingID and
+// returns its service catalog, but only if technicianUserID is assigned to
+// that booking — lets the technician's invoice editor offer the same
+// catalog-driven "Add Service" picker the shop owner uses, scoped to a
+// booking the technician actually has access to.
+func (r *repository) ListServicesForTechnicianBooking(ctx context.Context, technicianUserID, bookingID uuid.UUID) ([]ServiceItem, error) {
+	var shopID uuid.UUID
+	err := r.pool.QueryRow(ctx, `
+		SELECT b.shop_id
+		FROM bookings b
+		JOIN booking_assignments ba ON ba.booking_id = b.id
+		JOIN technicians t ON t.id = ba.technician_id
+		WHERE b.id = $1 AND t.user_id = $2
+	`, bookingID, technicianUserID).Scan(&shopID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrShopNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve technician booking shop: %w", err)
+	}
+	return r.ListShopServices(ctx, shopID)
+}
+
 func (r *repository) UpdateService(ctx context.Context, input UpdateServiceInput) error {
 	q := sqlc.New(r.pool)
 	n, err := q.UpdateService(ctx, sqlc.UpdateServiceParams{
@@ -708,59 +713,78 @@ func (r *repository) DeleteService(ctx context.Context, serviceID, shopID uuid.U
 	return nil
 }
 
-func (r *repository) DiscoverShops(ctx context.Context) ([]ShopSummaryItem, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT
-			s.id,
-			s.name,
-			COALESCE(s.profile_image_url, '')          AS profile_image_url,
-			s.address_line,
-			COALESCE(ST_Y(s.location::geometry), 0)::float8 AS latitude,
-			COALESCE(ST_X(s.location::geometry), 0)::float8 AS longitude,
-			s.service_mode::text,
-			s.average_rating::float8,
-			s.review_count,
-			MIN(sv.min_price::float8)                  AS price_min,
-			MAX(COALESCE(sv.max_price, sv.min_price)::float8) AS price_max
-		FROM shops s
-		JOIN services sv ON sv.shop_id = s.id
-		WHERE s.status = 'approved'
-		GROUP BY s.id, s.name, s.profile_image_url, s.address_line, s.location, s.service_mode, s.average_rating, s.review_count
-		ORDER BY s.name
-		LIMIT 500
-	`)
+func (r *repository) DiscoverShops(ctx context.Context, input DiscoverShopsInput) (*DiscoverShopsResult, error) {
+	categories := input.Categories
+	if categories == nil {
+		// pgx encodes a nil Go slice as SQL NULL (not an empty array) for an
+		// array param. cardinality(NULL::text[]) is itself NULL, so the
+		// query's "no category filter" check (cardinality(...) = 0) would
+		// evaluate to NULL/false and silently exclude every shop.
+		categories = []string{}
+	}
+	rows, err := sqlc.New(r.pool).DiscoverShops(ctx, sqlc.DiscoverShopsParams{
+		Categories:     categories,
+		MinRating:      toNullFloat8(input.MinRating),
+		PriceMin:       toNullFloat8(input.PriceMin),
+		PriceMax:       toNullFloat8(input.PriceMax),
+		MaxDistanceKm:  toNullFloat8(input.MaxDistanceKm),
+		SortBy:         input.SortBy,
+		PageOffset:     int32((input.Page - 1) * input.Limit),
+		PageLimit:      int32(input.Limit),
+		Lat:            toNullFloat8(input.Lat),
+		Lng:            toNullFloat8(input.Lng),
+		ExcludeOwnerID: input.ExcludeOwnerID,
+		Search:         toNullText(input.Search),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("discover shops: %w", err)
 	}
-	defer rows.Close()
 
-	var items []ShopSummaryItem
-	for rows.Next() {
-		var item ShopSummaryItem
-		if err := rows.Scan(
-			&item.ID,
-			&item.Name,
-			&item.ProfileImageURL,
-			&item.AddressLine,
-			&item.Latitude,
-			&item.Longitude,
-			&item.ServiceMode,
-			&item.AverageRating,
-			&item.ReviewCount,
-			&item.PriceMin,
-			&item.PriceMax,
-		); err != nil {
-			return nil, fmt.Errorf("scan shop: %w", err)
+	result := &DiscoverShopsResult{
+		Shops: make([]ShopSummaryItem, len(rows)),
+		Page:  input.Page,
+		Limit: input.Limit,
+	}
+	for i, row := range rows {
+		result.Total = row.TotalCount
+		item := ShopSummaryItem{
+			ID:              row.ID,
+			Name:            row.Name,
+			ProfileImageURL: row.ProfileImageUrl,
+			CoverImageURL:   row.CoverImageUrl,
+			AddressLine:     row.AddressLine,
+			Latitude:        row.Latitude,
+			Longitude:       row.Longitude,
+			ServiceMode:     row.ServiceMode,
+			AverageRating:   row.AverageRating,
+			ReviewCount:     row.ReviewCount,
+			PriceMin:        row.PriceMin,
+			PriceMax:        row.PriceMax,
+			CategoryNames:   row.CategoryNames,
+			ServiceNames:    row.ServiceNames,
 		}
-		items = append(items, item)
+		// -1 is the query's sentinel for "no lat/lng origin given" (see
+		// DiscoverShops in shops.sql) — never expose it as a real distance.
+		if row.DistanceKm >= 0 {
+			distanceKm := row.DistanceKm
+			item.DistanceKm = &distanceKm
+		}
+		result.Shops[i] = item
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate shops: %w", err)
+	if input.Limit > 0 {
+		result.TotalPages = int((result.Total + int64(input.Limit) - 1) / int64(input.Limit))
 	}
-	if items == nil {
-		items = []ShopSummaryItem{}
+	if result.TotalPages < 1 {
+		result.TotalPages = 1
 	}
-	return items, nil
+	return result, nil
+}
+
+func toNullFloat8(f *float64) pgtype.Float8 {
+	if f == nil {
+		return pgtype.Float8{Valid: false}
+	}
+	return pgtype.Float8{Float64: *f, Valid: true}
 }
 
 func createServiceRowToItem(row sqlc.CreateServiceRow) ServiceItem {

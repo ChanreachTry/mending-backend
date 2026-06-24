@@ -1,6 +1,8 @@
 package notification
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -15,29 +17,42 @@ import (
 )
 
 type Handler struct {
-	hub     *Hub
-	queries *sqlc.Queries
-	logger  *zap.Logger
+	hub         *Hub
+	queries     *sqlc.Queries
+	logger      *zap.Logger
+	shutdownCtx context.Context
 }
 
-func NewHandler(hub *Hub, queries *sqlc.Queries, logger *zap.Logger) *Handler {
-	return &Handler{hub: hub, queries: queries, logger: logger}
+func NewHandler(hub *Hub, queries *sqlc.Queries, logger *zap.Logger, shutdownCtx context.Context) *Handler {
+	return &Handler{hub: hub, queries: queries, logger: logger, shutdownCtx: shutdownCtx}
 }
 
 // stream opens a Server-Sent Events connection and pushes notifications in real time.
 func (h *Handler) stream(c *gin.Context) {
 	userID := mustUserID(c)
 
+	rc := http.NewResponseController(c.Writer)
+	if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+		h.logger.Warn("failed to clear write deadline for SSE", zap.Error(err))
+	}
+
 	ch, unsubscribe := h.hub.Subscribe(userID)
 	defer unsubscribe()
 
 	c.Header("Cache-Control", "no-cache")
+	c.Header("Content-Type", "text/event-stream")
 	c.Header("X-Accel-Buffering", "no") // disable nginx buffering
 
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
+	first := true
 	c.Stream(func(w io.Writer) bool {
+		if first {
+			first = false
+			fmt.Fprintf(w, ": connected\n\n")
+			return true
+		}
 		select {
 		case event, ok := <-ch:
 			if !ok {
@@ -50,6 +65,8 @@ func (h *Handler) stream(c *gin.Context) {
 			c.SSEvent("heartbeat", gin.H{})
 			return true
 		case <-c.Request.Context().Done():
+			return false
+		case <-h.shutdownCtx.Done():
 			return false
 		}
 	})

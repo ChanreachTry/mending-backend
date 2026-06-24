@@ -210,11 +210,14 @@ const setDefaultCustomerAddress = `-- name: SetDefaultCustomerAddress :exec
 WITH unset AS (
   UPDATE customer_addresses
   SET is_default = FALSE
-  WHERE user_id = $2 AND is_default = TRUE
+  WHERE user_id = $2 AND is_default = TRUE AND id != $1
+  RETURNING id
 )
 UPDATE customer_addresses
 SET is_default = TRUE
-WHERE customer_addresses.id = $1 AND customer_addresses.user_id = $2
+WHERE customer_addresses.id = $1
+  AND customer_addresses.user_id = $2
+  AND (SELECT count(*) FROM unset) >= 0
 `
 
 type SetDefaultCustomerAddressParams struct {
@@ -222,8 +225,29 @@ type SetDefaultCustomerAddressParams struct {
 	UserID uuid.UUID `json:"user_id"`
 }
 
+// The (SELECT count(*) FROM unset) >= 0 clause is always true and matches
+// every row, but it forces the main UPDATE to read from the "unset" CTE,
+// creating a data dependency so Postgres runs it first. Without this,
+// the two writes are unordered (same snapshot) and can momentarily both
+// hold is_default = TRUE, tripping idx_customer_addresses_user_default.
 func (q *Queries) SetDefaultCustomerAddress(ctx context.Context, arg SetDefaultCustomerAddressParams) error {
 	_, err := q.db.Exec(ctx, setDefaultCustomerAddress, arg.ID, arg.UserID)
+	return err
+}
+
+const unsetDefaultCustomerAddress = `-- name: UnsetDefaultCustomerAddress :exec
+UPDATE customer_addresses
+SET is_default = FALSE
+WHERE id = $1 AND user_id = $2 AND is_default = TRUE
+`
+
+type UnsetDefaultCustomerAddressParams struct {
+	ID     uuid.UUID `json:"id"`
+	UserID uuid.UUID `json:"user_id"`
+}
+
+func (q *Queries) UnsetDefaultCustomerAddress(ctx context.Context, arg UnsetDefaultCustomerAddressParams) error {
+	_, err := q.db.Exec(ctx, unsetDefaultCustomerAddress, arg.ID, arg.UserID)
 	return err
 }
 

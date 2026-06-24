@@ -71,14 +71,27 @@ RETURNING
   updated_at;
 
 -- name: SetDefaultCustomerAddress :exec
+-- The (SELECT count(*) FROM unset) >= 0 clause is always true and matches
+-- every row, but it forces the main UPDATE to read from the "unset" CTE,
+-- creating a data dependency so Postgres runs it first. Without this,
+-- the two writes are unordered (same snapshot) and can momentarily both
+-- hold is_default = TRUE, tripping idx_customer_addresses_user_default.
 WITH unset AS (
   UPDATE customer_addresses
   SET is_default = FALSE
-  WHERE user_id = @user_id AND is_default = TRUE
+  WHERE user_id = @user_id AND is_default = TRUE AND id != @id
+  RETURNING id
 )
 UPDATE customer_addresses
 SET is_default = TRUE
-WHERE customer_addresses.id = @id AND customer_addresses.user_id = @user_id;
+WHERE customer_addresses.id = @id
+  AND customer_addresses.user_id = @user_id
+  AND (SELECT count(*) FROM unset) >= 0;
+
+-- name: UnsetDefaultCustomerAddress :exec
+UPDATE customer_addresses
+SET is_default = FALSE
+WHERE id = @id AND user_id = @user_id AND is_default = TRUE;
 
 -- name: DeleteCustomerAddress :exec
 DELETE FROM customer_addresses

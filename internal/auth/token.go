@@ -15,18 +15,16 @@ type Claims struct {
 	Email             string    `json:"email"`
 	Role              string    `json:"role"`
 	IsProfileComplete bool      `json:"is_profile_complete"`
-	HasShop           bool      `json:"has_shop"`
 	jwt.RegisteredClaims
 }
 
-func GenerateAccessToken(secret string, ttl time.Duration, userID uuid.UUID, email, role string, isProfileComplete, hasShop bool) (string, error) {
+func GenerateAccessToken(secret string, ttl time.Duration, userID uuid.UUID, email, role string, isProfileComplete bool) (string, error) {
 	now := time.Now()
 	claims := Claims{
 		UserID:            userID,
 		Email:             email,
 		Role:              role,
 		IsProfileComplete: isProfileComplete,
-		HasShop:           hasShop,
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),

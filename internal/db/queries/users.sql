@@ -57,3 +57,26 @@ UPDATE users SET
   is_email_verified = FALSE
 WHERE id = @id
 RETURNING *;
+
+-- name: PatchUserProfile :exec
+UPDATE users SET
+  full_name         = CASE WHEN @full_name::text <> '' THEN @full_name::text ELSE full_name END,
+  phone_number      = CASE WHEN @phone_number::text <> '' THEN @phone_number::text ELSE phone_number END,
+  profile_image_url = CASE WHEN @profile_image_url::text <> '' THEN @profile_image_url::text ELSE profile_image_url END
+WHERE id = @id;
+
+-- name: CheckUsernameExists :one
+SELECT EXISTS(SELECT 1 FROM users WHERE username = @username);
+
+-- name: CheckEmailExistsExcluding :one
+SELECT EXISTS(SELECT 1 FROM users WHERE email = @email AND id != @exclude_user_id);
+
+-- name: PatchTechnicianUser :exec
+UPDATE users SET
+  full_name         = COALESCE(sqlc.narg(full_name), full_name),
+  username          = COALESCE(sqlc.narg(username), username),
+  phone_number      = COALESCE(sqlc.narg(phone_number), phone_number),
+  profile_image_url = COALESCE(sqlc.narg(profile_image_url), profile_image_url),
+  email             = COALESCE(sqlc.narg(email), email),
+  updated_at        = NOW()
+WHERE id = @id;

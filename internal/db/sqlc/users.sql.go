@@ -12,6 +12,33 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const checkEmailExistsExcluding = `-- name: CheckEmailExistsExcluding :one
+SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND id != $2)
+`
+
+type CheckEmailExistsExcludingParams struct {
+	Email         pgtype.Text `json:"email"`
+	ExcludeUserID uuid.UUID   `json:"exclude_user_id"`
+}
+
+func (q *Queries) CheckEmailExistsExcluding(ctx context.Context, arg CheckEmailExistsExcludingParams) (bool, error) {
+	row := q.db.QueryRow(ctx, checkEmailExistsExcluding, arg.Email, arg.ExcludeUserID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const checkUsernameExists = `-- name: CheckUsernameExists :one
+SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)
+`
+
+func (q *Queries) CheckUsernameExists(ctx context.Context, username string) (bool, error) {
+	row := q.db.QueryRow(ctx, checkUsernameExists, username)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const completeUserProfile = `-- name: CompleteUserProfile :one
 UPDATE users SET
   full_name           = $1,
@@ -165,6 +192,63 @@ WHERE id = $1
 
 func (q *Queries) MarkEmailVerified(ctx context.Context, id uuid.UUID) error {
 	_, err := q.db.Exec(ctx, markEmailVerified, id)
+	return err
+}
+
+const patchTechnicianUser = `-- name: PatchTechnicianUser :exec
+UPDATE users SET
+  full_name         = COALESCE($1, full_name),
+  username          = COALESCE($2, username),
+  phone_number      = COALESCE($3, phone_number),
+  profile_image_url = COALESCE($4, profile_image_url),
+  email             = COALESCE($5, email),
+  updated_at        = NOW()
+WHERE id = $6
+`
+
+type PatchTechnicianUserParams struct {
+	FullName        pgtype.Text `json:"full_name"`
+	Username        pgtype.Text `json:"username"`
+	PhoneNumber     pgtype.Text `json:"phone_number"`
+	ProfileImageUrl pgtype.Text `json:"profile_image_url"`
+	Email           pgtype.Text `json:"email"`
+	ID              uuid.UUID   `json:"id"`
+}
+
+func (q *Queries) PatchTechnicianUser(ctx context.Context, arg PatchTechnicianUserParams) error {
+	_, err := q.db.Exec(ctx, patchTechnicianUser,
+		arg.FullName,
+		arg.Username,
+		arg.PhoneNumber,
+		arg.ProfileImageUrl,
+		arg.Email,
+		arg.ID,
+	)
+	return err
+}
+
+const patchUserProfile = `-- name: PatchUserProfile :exec
+UPDATE users SET
+  full_name         = CASE WHEN $1::text <> '' THEN $1::text ELSE full_name END,
+  phone_number      = CASE WHEN $2::text <> '' THEN $2::text ELSE phone_number END,
+  profile_image_url = CASE WHEN $3::text <> '' THEN $3::text ELSE profile_image_url END
+WHERE id = $4
+`
+
+type PatchUserProfileParams struct {
+	FullName        string    `json:"full_name"`
+	PhoneNumber     string    `json:"phone_number"`
+	ProfileImageUrl string    `json:"profile_image_url"`
+	ID              uuid.UUID `json:"id"`
+}
+
+func (q *Queries) PatchUserProfile(ctx context.Context, arg PatchUserProfileParams) error {
+	_, err := q.db.Exec(ctx, patchUserProfile,
+		arg.FullName,
+		arg.PhoneNumber,
+		arg.ProfileImageUrl,
+		arg.ID,
+	)
 	return err
 }
 

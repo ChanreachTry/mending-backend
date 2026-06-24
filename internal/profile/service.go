@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html/template"
 	"strings"
 	"time"
 
@@ -13,9 +14,11 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/ChanreachTry/mending-backend/internal/auth"
 	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
 	"github.com/ChanreachTry/mending-backend/internal/email"
+	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
 
 const emailVerifyTokenTTL = 24 * time.Hour
@@ -30,6 +33,7 @@ type Service interface {
 	GetProfile(ctx context.Context, userID uuid.UUID) (*Profile, error)
 	UpdateProfile(ctx context.Context, input UpdateProfileInput) (*Profile, error)
 	RequestEmailChange(ctx context.Context, input ChangeEmailInput) error
+	ResendEmailVerification(ctx context.Context, userID uuid.UUID) error
 	VerifyEmail(ctx context.Context, token string) error
 	ChangePassword(ctx context.Context, input ChangePasswordInput) error
 
@@ -42,21 +46,23 @@ type Service interface {
 }
 
 type service struct {
-	repo   Repository
-	mailer *email.Mailer
-	auth   *config.AuthConfig
-	srv    *config.ServerConfig
-	logger *zap.Logger
+	repo    Repository
+	authSvc auth.Service
+	mailer  *email.Mailer
+	auth    *config.AuthConfig
+	srv     *config.ServerConfig
+	logger  *zap.Logger
 }
 
 func NewService(
 	repo Repository,
+	authSvc auth.Service,
 	mailer *email.Mailer,
-	auth *config.AuthConfig,
+	authCfg *config.AuthConfig,
 	srv *config.ServerConfig,
 	logger *zap.Logger,
 ) Service {
-	return &service{repo: repo, mailer: mailer, auth: auth, srv: srv, logger: logger}
+	return &service{repo: repo, authSvc: authSvc, mailer: mailer, auth: authCfg, srv: srv, logger: logger}
 }
 
 func (s *service) GetProfile(ctx context.Context, userID uuid.UUID) (*Profile, error) {
@@ -102,29 +108,31 @@ func (s *service) RequestEmailChange(ctx context.Context, input ChangeEmailInput
 		return ErrEmailInUse
 	}
 
-	token, err := s.generateEmailVerifyToken(input.UserID, input.NewEmail)
-	if err != nil {
-		return fmt.Errorf("generate token: %w", err)
+	// Apply the new email immediately (so it's visible right away, e.g. if
+	// the technician mistyped it and needs to fix it again) and mark it
+	// unverified; UpdateUserEmail flips is_email_verified back to false in
+	// the same statement. The emailed link below only confirms ownership.
+	if _, err := s.repo.UpdateEmail(ctx, input.UserID, input.NewEmail); err != nil {
+		return fmt.Errorf("update email: %w", err)
 	}
 
-	verifyURL := fmt.Sprintf("%s/profile/verify-email?token=%s", s.srv.FrontendURL, token)
-	body := fmt.Sprintf(`
-<p>Hi %s,</p>
-<p>You requested to change your email address to <strong>%s</strong>.</p>
-<p>Click the link below to verify your new email address:</p>
-<p><a href="%s">Verify Email Address</a></p>
-<p>This link expires in 24 hours. If you did not request this change, you can safely ignore this email.</p>`,
-		current.FullName, input.NewEmail, verifyURL)
+	s.sendEmailVerificationLink(input.UserID, current.FullName, input.NewEmail)
+	return nil
+}
 
-	go func() {
-		if err := s.mailer.Send([]string{input.NewEmail}, "Verify your new email address", body); err != nil {
-			s.logger.Error("failed to send email verification",
-				zap.String("user_id", input.UserID.String()),
-				zap.Error(err),
-			)
-		}
-	}()
+func (s *service) ResendEmailVerification(ctx context.Context, userID uuid.UUID) error {
+	current, err := s.repo.GetUserByID(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("get user: %w", err)
+	}
+	if current.Email == "" {
+		return ErrNoEmailOnFile
+	}
+	if current.IsEmailVerified {
+		return ErrEmailAlreadyVerified
+	}
 
+	s.sendEmailVerificationLink(userID, current.FullName, current.Email)
 	return nil
 }
 
@@ -134,8 +142,15 @@ func (s *service) VerifyEmail(ctx context.Context, token string) error {
 		return ErrInvalidToken
 	}
 
-	if _, err := s.repo.UpdateEmail(ctx, claims.UserID, claims.NewEmail); err != nil {
-		return fmt.Errorf("update email: %w", err)
+	// The email itself was already applied when the change was requested
+	// (see RequestEmailChange). Guard against a stale link: if the address
+	// has since changed again, this token no longer matches what's on file.
+	current, err := s.repo.GetUserByID(ctx, claims.UserID)
+	if err != nil {
+		return fmt.Errorf("get user: %w", err)
+	}
+	if current.Email != claims.NewEmail {
+		return ErrInvalidToken
 	}
 
 	if err := s.repo.MarkEmailVerified(ctx, claims.UserID); err != nil {
@@ -158,12 +173,25 @@ func (s *service) ChangePassword(ctx context.Context, input ChangePasswordInput)
 		return ErrInvalidPassword
 	}
 
+	if err := validation.ValidatePassword(input.NewPassword); err != nil {
+		return err
+	}
+
 	hash, err := bcrypt.GenerateFromPassword([]byte(input.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
 
-	return s.repo.UpdatePassword(ctx, input.UserID, string(hash))
+	if err := s.repo.UpdatePassword(ctx, input.UserID, string(hash)); err != nil {
+		return err
+	}
+
+	if err := s.authSvc.LogoutAll(ctx, input.UserID); err != nil {
+		s.logger.Warn("failed to revoke sessions after password change",
+			zap.String("user_id", input.UserID.String()), zap.Error(err))
+	}
+
+	return nil
 }
 
 func (s *service) CreateAddress(ctx context.Context, input CreateAddressInput) (*Address, error) {
@@ -178,6 +206,14 @@ func (s *service) CreateAddress(ctx context.Context, input CreateAddressInput) (
 	if err != nil {
 		return nil, fmt.Errorf("create address: %w", err)
 	}
+
+	if input.IsDefault {
+		if err := s.repo.SetDefaultAddress(ctx, addr.ID, input.UserID); err != nil {
+			return nil, fmt.Errorf("set default address: %w", err)
+		}
+		addr.IsDefault = true
+	}
+
 	return addr, nil
 }
 
@@ -190,7 +226,7 @@ func (s *service) GetAddress(ctx context.Context, id, userID uuid.UUID) (*Addres
 }
 
 func (s *service) UpdateAddress(ctx context.Context, input UpdateAddressInput) (*Address, error) {
-	return s.repo.UpdateAddress(ctx, sqlc.UpdateCustomerAddressParams{
+	addr, err := s.repo.UpdateAddress(ctx, sqlc.UpdateCustomerAddressParams{
 		ID:          input.ID,
 		UserID:      input.UserID,
 		Label:       input.Label,
@@ -198,6 +234,27 @@ func (s *service) UpdateAddress(ctx context.Context, input UpdateAddressInput) (
 		Longitude:   input.Longitude,
 		Latitude:    input.Latitude,
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	if input.IsDefault != nil {
+		if *input.IsDefault && !addr.IsDefault {
+			if err := s.repo.SetDefaultAddress(ctx, addr.ID, input.UserID); err != nil {
+				return nil, fmt.Errorf("set default address: %w", err)
+			}
+			addr.IsDefault = true
+		}
+
+		if !*input.IsDefault && addr.IsDefault {
+			if err := s.repo.UnsetDefaultAddress(ctx, addr.ID, input.UserID); err != nil {
+				return nil, fmt.Errorf("unset default address: %w", err)
+			}
+			addr.IsDefault = false
+		}
+	}
+
+	return addr, nil
 }
 
 func (s *service) SetDefaultAddress(ctx context.Context, id, userID uuid.UUID) error {
@@ -212,6 +269,42 @@ func (s *service) DeleteAddress(ctx context.Context, id, userID uuid.UUID) error
 		return err
 	}
 	return s.repo.DeleteAddress(ctx, id, userID)
+}
+
+func (s *service) sendEmailVerificationLink(userID uuid.UUID, fullName, targetEmail string) {
+	token, err := s.generateEmailVerifyToken(userID, targetEmail)
+	if err != nil {
+		s.logger.Error("failed to generate email verify token", zap.Error(err))
+		return
+	}
+	verifyURL := fmt.Sprintf("%s/profile/verify-email?token=%s", s.srv.FrontendURL, token)
+
+	body := template.HTML(fmt.Sprintf(
+		`<p>Hi %s,</p><p>Click below to verify your email address:</p>`,
+		fullName,
+	))
+	html, err := email.Render(email.TemplateData{
+		Title:        "Verify Your Email Address",
+		Subtitle:     "Confirm your email address",
+		Body:         body,
+		InfoNote:     "This link expires in 24 hours. If you did not request this, you can safely ignore this email.",
+		CTALabel:     "Verify Email Address",
+		CTAURL:       verifyURL,
+		AssetBaseURL: s.srv.FrontendURL,
+	})
+	if err != nil {
+		s.logger.Error("failed to render email verification template", zap.Error(err))
+		return
+	}
+
+	go func() {
+		if err := s.mailer.Send([]string{targetEmail}, "Verify your email address", html); err != nil {
+			s.logger.Error("failed to send email verification",
+				zap.String("user_id", userID.String()),
+				zap.Error(err),
+			)
+		}
+	}()
 }
 
 func (s *service) generateEmailVerifyToken(userID uuid.UUID, newEmail string) (string, error) {

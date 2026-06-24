@@ -10,22 +10,24 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
 )
 
 type Repository interface {
 	ListShopReviews(ctx context.Context, shopID uuid.UUID, f ReviewFilter) ([]Review, int64, error)
 	GetByBookingID(ctx context.Context, bookingID uuid.UUID) (*Review, error)
 
-	CreateReview(ctx context.Context, customerID, bookingID uuid.UUID, rating int, comment *string) (*Review, error)
-	UpdateReview(ctx context.Context, bookingID, customerID uuid.UUID, rating int, comment *string) (*Review, error)
-	DeleteReview(ctx context.Context, bookingID, customerID uuid.UUID) ([]string, error)
-
-	AddImage(ctx context.Context, bookingID, customerID uuid.UUID, imageURL string, sortOrder *int) (*ReviewImage, error)
-	DeleteImage(ctx context.Context, imageID, bookingID, customerID uuid.UUID) (string, error)
+	CreateReview(ctx context.Context, customerID, bookingID uuid.UUID, rating int, comment *string, isAnonymous bool, imageURLs []string) (*Review, error)
+	UpdateReview(ctx context.Context, bookingID, customerID uuid.UUID, rating int, comment *string, isAnonymous bool, removeImageIDs []uuid.UUID, newImageURLs []string) (*Review, []string, error)
+	DeleteReview(ctx context.Context, bookingID, customerID uuid.UUID) ([]string, uuid.UUID, error)
 
 	CreateReply(ctx context.Context, bookingID, ownerID uuid.UUID, comment string) (*ReviewReply, error)
 	UpdateReply(ctx context.Context, bookingID, ownerID uuid.UUID, comment string) (*ReviewReply, error)
 	DeleteReply(ctx context.Context, bookingID, ownerID uuid.UUID) error
+
+	GetShopOwnerUserID(ctx context.Context, shopID uuid.UUID) (uuid.UUID, error)
+	CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error
 }
 
 type repository struct {
@@ -37,6 +39,30 @@ func NewRepository(pool *pgxpool.Pool) Repository {
 }
 
 // ---- helpers ----
+
+// execer is satisfied by both *pgxpool.Pool and pgx.Tx, so recalcShopRating
+// can run either standalone or inside an in-flight transaction.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// recalcShopRating recomputes shops.average_rating and shops.review_count
+// from the reviews table. Reviews don't denormalize onto the shop on their
+// own, so every create/update/delete must call this to keep shop discovery
+// sorting/filtering (which reads those columns directly) accurate.
+func recalcShopRating(ctx context.Context, q execer, shopID uuid.UUID) error {
+	_, err := q.Exec(ctx, `
+		UPDATE shops SET
+			average_rating = COALESCE((SELECT ROUND(AVG(rating)::numeric, 2) FROM reviews WHERE shop_id = $1), 0),
+			review_count   = (SELECT COUNT(*) FROM reviews WHERE shop_id = $1),
+			updated_at     = NOW()
+		WHERE id = $1
+	`, shopID)
+	if err != nil {
+		return fmt.Errorf("recalc shop rating: %w", err)
+	}
+	return nil
+}
 
 func (r *repository) fetchImages(ctx context.Context, reviewIDs []uuid.UUID) (map[uuid.UUID][]ReviewImage, error) {
 	rows, err := r.pool.Query(ctx, `
@@ -89,10 +115,11 @@ type scanner interface {
 
 func scanReview(s scanner) (*Review, error) {
 	var rv Review
-	var bookingID, reviewerID, reviewerName, comment pgtype.Text
+	var bookingID, reviewerID, reviewerName, comment, profileImageURL pgtype.Text
 	err := s.Scan(
 		&rv.ID, &bookingID, &rv.ShopID, &reviewerID, &reviewerName,
 		&rv.Rating, &comment, &rv.CreatedAt, &rv.UpdatedAt,
+		&rv.IsAnonymous, &profileImageURL,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrReviewNotFound
@@ -104,12 +131,17 @@ func scanReview(s scanner) (*Review, error) {
 		id, _ := uuid.Parse(bookingID.String)
 		rv.BookingID = &id
 	}
-	if reviewerID.Valid {
-		id, _ := uuid.Parse(reviewerID.String)
-		rv.ReviewerID = &id
-	}
-	if reviewerName.Valid {
-		rv.ReviewerName = &reviewerName.String
+	if !rv.IsAnonymous {
+		if reviewerID.Valid {
+			id, _ := uuid.Parse(reviewerID.String)
+			rv.ReviewerID = &id
+		}
+		if reviewerName.Valid {
+			rv.ReviewerName = &reviewerName.String
+		}
+		if profileImageURL.Valid {
+			rv.ReviewerProfileImageURL = &profileImageURL.String
+		}
 	}
 	if comment.Valid {
 		rv.Comment = &comment.String
@@ -120,7 +152,8 @@ func scanReview(s scanner) (*Review, error) {
 
 const reviewSelectCols = `
 	r.id, r.booking_id::text, r.shop_id, r.reviewer_id::text, u.full_name,
-	r.rating, r.comment, r.created_at, r.updated_at
+	r.rating, r.comment, r.created_at, r.updated_at,
+	r.is_anonymous, u.profile_image_url
 `
 
 // ---- reads ----
@@ -219,7 +252,11 @@ func (r *repository) GetByBookingID(ctx context.Context, bookingID uuid.UUID) (*
 
 // ---- customer review CRUD ----
 
-func (r *repository) CreateReview(ctx context.Context, customerID, bookingID uuid.UUID, rating int, comment *string) (*Review, error) {
+func (r *repository) CreateReview(ctx context.Context, customerID, bookingID uuid.UUID, rating int, comment *string, isAnonymous bool, imageURLs []string) (*Review, error) {
+	if len(imageURLs) > maxReviewImages {
+		return nil, ErrTooManyImages
+	}
+
 	var shopID uuid.UUID
 	var status string
 	err := r.pool.QueryRow(ctx,
@@ -241,130 +278,178 @@ func (r *repository) CreateReview(ctx context.Context, customerID, bookingID uui
 		commentParam = pgtype.Text{String: *comment, Valid: true}
 	}
 
-	// Insert, then re-fetch with the reviewer name join.
-	if _, err := r.pool.Exec(ctx, `
-		INSERT INTO reviews (booking_id, shop_id, reviewer_id, rating, comment)
-		VALUES ($1, $2, $3, $4, $5)
-	`, bookingID, shopID, customerID, rating, commentParam); err != nil {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	var reviewID uuid.UUID
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO reviews (booking_id, shop_id, reviewer_id, rating, comment, is_anonymous)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id
+	`, bookingID, shopID, customerID, rating, commentParam, isAnonymous).Scan(&reviewID); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return nil, ErrReviewExists
 		}
 		return nil, fmt.Errorf("insert review: %w", err)
 	}
+
+	for i, url := range imageURLs {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO review_images (review_id, image_url, sort_order)
+			VALUES ($1, $2, $3)
+		`, reviewID, url, i+1); err != nil {
+			return nil, fmt.Errorf("insert image: %w", err)
+		}
+	}
+
+	if err := recalcShopRating(ctx, tx, shopID); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit tx: %w", err)
+	}
 	return r.GetByBookingID(ctx, bookingID)
 }
 
-func (r *repository) UpdateReview(ctx context.Context, bookingID, customerID uuid.UUID, rating int, comment *string) (*Review, error) {
+// UpdateReview updates rating/comment, removes the given existing images,
+// and adds newImageURLs, all in one transaction. It returns the updated
+// review plus the URLs of any removed images, so the caller can clean them
+// up from storage.
+func (r *repository) UpdateReview(ctx context.Context, bookingID, customerID uuid.UUID, rating int, comment *string, isAnonymous bool, removeImageIDs []uuid.UUID, newImageURLs []string) (*Review, []string, error) {
 	commentParam := pgtype.Text{}
 	if comment != nil {
 		commentParam = pgtype.Text{String: *comment, Valid: true}
 	}
 
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE reviews SET rating = $3, comment = $4, updated_at = NOW()
-		WHERE booking_id = $1 AND reviewer_id = $2
-	`, bookingID, customerID, rating, commentParam)
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("update review: %w", err)
+		return nil, nil, fmt.Errorf("begin tx: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return nil, ErrReviewNotFound
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	var reviewID, shopID uuid.UUID
+	if err := tx.QueryRow(ctx, `
+		UPDATE reviews SET rating = $3, comment = $4, is_anonymous = $5, updated_at = NOW()
+		WHERE booking_id = $1 AND reviewer_id = $2
+		RETURNING id, shop_id
+	`, bookingID, customerID, rating, commentParam, isAnonymous).Scan(&reviewID, &shopID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrReviewNotFound
+		}
+		return nil, nil, fmt.Errorf("update review: %w", err)
 	}
-	return r.GetByBookingID(ctx, bookingID)
+
+	var removedURLs []string
+	for _, imageID := range removeImageIDs {
+		var url string
+		if err := tx.QueryRow(ctx,
+			"DELETE FROM review_images WHERE id = $1 AND review_id = $2 RETURNING image_url",
+			imageID, reviewID,
+		).Scan(&url); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, nil, ErrImageNotFound
+			}
+			return nil, nil, fmt.Errorf("delete image: %w", err)
+		}
+		removedURLs = append(removedURLs, url)
+	}
+
+	if len(newImageURLs) > 0 {
+		var remaining int
+		if err := tx.QueryRow(ctx,
+			"SELECT COUNT(*) FROM review_images WHERE review_id = $1", reviewID,
+		).Scan(&remaining); err != nil {
+			return nil, nil, fmt.Errorf("count images: %w", err)
+		}
+		if remaining+len(newImageURLs) > maxReviewImages {
+			return nil, nil, ErrTooManyImages
+		}
+
+		var nextOrder int
+		if err := tx.QueryRow(ctx,
+			"SELECT COALESCE(MAX(sort_order), 0) FROM review_images WHERE review_id = $1", reviewID,
+		).Scan(&nextOrder); err != nil {
+			return nil, nil, fmt.Errorf("get next sort order: %w", err)
+		}
+		for _, url := range newImageURLs {
+			nextOrder++
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO review_images (review_id, image_url, sort_order)
+				VALUES ($1, $2, $3)
+			`, reviewID, url, nextOrder); err != nil {
+				return nil, nil, fmt.Errorf("insert image: %w", err)
+			}
+		}
+	}
+
+	if err := recalcShopRating(ctx, tx, shopID); err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, fmt.Errorf("commit tx: %w", err)
+	}
+
+	rv, err := r.GetByBookingID(ctx, bookingID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rv, removedURLs, nil
 }
 
-func (r *repository) DeleteReview(ctx context.Context, bookingID, customerID uuid.UUID) ([]string, error) {
-	// Collect image URLs before cascade delete.
-	rows, err := r.pool.Query(ctx, `
-		SELECT ri.image_url FROM review_images ri
-		JOIN reviews rv ON rv.id = ri.review_id
-		WHERE rv.booking_id = $1 AND rv.reviewer_id = $2
-	`, bookingID, customerID)
+func (r *repository) DeleteReview(ctx context.Context, bookingID, customerID uuid.UUID) ([]string, uuid.UUID, error) {
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fetch image urls: %w", err)
+		return nil, uuid.Nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	var reviewID, shopID uuid.UUID
+	if err := tx.QueryRow(ctx,
+		"SELECT id, shop_id FROM reviews WHERE booking_id = $1 AND reviewer_id = $2",
+		bookingID, customerID,
+	).Scan(&reviewID, &shopID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, uuid.Nil, ErrReviewNotFound
+		}
+		return nil, uuid.Nil, fmt.Errorf("get review: %w", err)
+	}
+
+	rows, err := tx.Query(ctx, "SELECT image_url FROM review_images WHERE review_id = $1", reviewID)
+	if err != nil {
+		return nil, uuid.Nil, fmt.Errorf("fetch image urls: %w", err)
 	}
 	var urls []string
 	for rows.Next() {
 		var u string
 		if err := rows.Scan(&u); err != nil {
 			rows.Close()
-			return nil, fmt.Errorf("scan url: %w", err)
+			return nil, uuid.Nil, fmt.Errorf("scan url: %w", err)
 		}
 		urls = append(urls, u)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, uuid.Nil, err
 	}
 
-	tag, err := r.pool.Exec(ctx,
-		"DELETE FROM reviews WHERE booking_id = $1 AND reviewer_id = $2",
-		bookingID, customerID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("delete review: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return nil, ErrReviewNotFound
-	}
-	return urls, nil
-}
-
-// ---- customer image CRUD ----
-
-func (r *repository) AddImage(ctx context.Context, bookingID, customerID uuid.UUID, imageURL string, sortOrder *int) (*ReviewImage, error) {
-	var reviewID uuid.UUID
-	if err := r.pool.QueryRow(ctx,
-		"SELECT id FROM reviews WHERE booking_id = $1 AND reviewer_id = $2",
-		bookingID, customerID,
-	).Scan(&reviewID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrReviewNotFound
-		}
-		return nil, fmt.Errorf("get review: %w", err)
+	if _, err := tx.Exec(ctx, "DELETE FROM reviews WHERE id = $1", reviewID); err != nil {
+		return nil, uuid.Nil, fmt.Errorf("delete review: %w", err)
 	}
 
-	order := 1
-	if sortOrder != nil {
-		order = *sortOrder
-	} else {
-		_ = r.pool.QueryRow(ctx,
-			"SELECT COALESCE(MAX(sort_order), 0) + 1 FROM review_images WHERE review_id = $1",
-			reviewID,
-		).Scan(&order)
+	if err := recalcShopRating(ctx, tx, shopID); err != nil {
+		return nil, uuid.Nil, err
 	}
 
-	var img ReviewImage
-	if err := r.pool.QueryRow(ctx, `
-		INSERT INTO review_images (review_id, image_url, sort_order)
-		VALUES ($1, $2, $3)
-		RETURNING id, review_id, image_url, sort_order, uploaded_at
-	`, reviewID, imageURL, order).Scan(
-		&img.ID, &img.ReviewID, &img.ImageURL, &img.SortOrder, &img.UploadedAt,
-	); err != nil {
-		return nil, fmt.Errorf("insert image: %w", err)
+	if err := tx.Commit(ctx); err != nil {
+		return nil, uuid.Nil, fmt.Errorf("commit tx: %w", err)
 	}
-	return &img, nil
-}
-
-func (r *repository) DeleteImage(ctx context.Context, imageID, bookingID, customerID uuid.UUID) (string, error) {
-	var imageURL string
-	if err := r.pool.QueryRow(ctx, `
-		SELECT ri.image_url FROM review_images ri
-		JOIN reviews rv ON rv.id = ri.review_id
-		WHERE ri.id = $1 AND rv.booking_id = $2 AND rv.reviewer_id = $3
-	`, imageID, bookingID, customerID).Scan(&imageURL); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", ErrImageNotFound
-		}
-		return "", fmt.Errorf("get image: %w", err)
-	}
-
-	if _, err := r.pool.Exec(ctx, "DELETE FROM review_images WHERE id = $1", imageID); err != nil {
-		return "", fmt.Errorf("delete image: %w", err)
-	}
-	return imageURL, nil
+	return urls, shopID, nil
 }
 
 // ---- owner reply CRUD ----
@@ -431,6 +516,36 @@ func (r *repository) DeleteReply(ctx context.Context, bookingID, ownerID uuid.UU
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrReplyNotFound
+	}
+	return nil
+}
+
+// ---- notifications ----
+
+// GetShopOwnerUserID returns the owner's user ID for a given shop ID.
+func (r *repository) GetShopOwnerUserID(ctx context.Context, shopID uuid.UUID) (uuid.UUID, error) {
+	var ownerID uuid.UUID
+	if err := r.pool.QueryRow(ctx, "SELECT owner_id FROM shops WHERE id = $1", shopID).Scan(&ownerID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, ErrBookingNotFound
+		}
+		return uuid.Nil, fmt.Errorf("get shop owner: %w", err)
+	}
+	return ownerID, nil
+}
+
+// CreateNotification persists a notification row for the notifications page
+// / unread count. Paired with Hub.Publish (live SSE push) in service.notify.
+func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error {
+	_, err := sqlc.New(r.pool).CreateNotification(ctx, sqlc.CreateNotificationParams{
+		UserID:   userID,
+		Type:     notifType,
+		Title:    title,
+		Body:     body,
+		Metadata: metadata,
+	})
+	if err != nil {
+		return fmt.Errorf("create notification: %w", err)
 	}
 	return nil
 }

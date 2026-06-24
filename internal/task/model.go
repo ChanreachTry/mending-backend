@@ -8,14 +8,19 @@ import (
 )
 
 var (
-	ErrTaskNotFound            = errors.New("task not found or not assigned to you")
-	ErrInvalidTransition       = errors.New("invalid status transition")
-	ErrReportNotFound          = errors.New("repair report not found")
-	ErrImageLimitReached       = errors.New("maximum 2 completion images per service already uploaded")
-	ErrReportSummaryRequired   = errors.New("repair report summary is required before completing")
-	ErrTechnicianNotActive     = errors.New("your technician account is not active")
-	ErrServiceNotInBooking     = errors.New("service does not belong to this booking")
+	ErrTaskNotFound          = errors.New("task not found or not assigned to you")
+	ErrInvalidTransition     = errors.New("invalid status transition")
+	ErrReportNotFound        = errors.New("repair report not found")
+	ErrImageLimitReached   = errors.New("maximum completion images already uploaded for this service")
+	ErrTechnicianNotActive = errors.New("your technician account is not active")
+	ErrServiceNotInBooking   = errors.New("service does not belong to this booking")
 )
+
+// maxCompletionImagesPerServiceUnit caps completion images per *quantity
+// unit* of a booking service, not per service row — e.g. a service booked
+// with quantity 3 allows up to 6 images total (one image group per unit, up
+// to this many each), matching the technician UI which uploads per unit.
+const maxCompletionImagesPerServiceUnit = 2
 
 // onSiteTransitions defines the status progression for on-site bookings.
 var onSiteTransitions = map[string]string{
@@ -28,7 +33,8 @@ var onSiteTransitions = map[string]string{
 
 // inStoreTransitions defines the status progression for in-store bookings.
 var inStoreTransitions = map[string]string{
-	"assigned":  "checking",
+	"assigned":  "arrived",
+	"arrived":   "checking",
 	"checking":  "repairing",
 	"repairing": "completed",
 }
@@ -111,7 +117,7 @@ type UpdateStatusInput struct {
 	Note   string `json:"note"`
 }
 
-// UpdateReportInput is the request body for PATCH /tasks/:id/report.
-type UpdateReportInput struct {
-	Summary string `json:"summary" binding:"required"`
+// AddNoteInput is the request body for POST /tasks/:id/notes.
+type AddNoteInput struct {
+	Note string `json:"note" binding:"required"`
 }

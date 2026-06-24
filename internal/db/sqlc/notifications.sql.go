@@ -13,9 +13,19 @@ import (
 )
 
 const createNotification = `-- name: CreateNotification :one
-INSERT INTO notifications (user_id, type, title, body, metadata)
-VALUES ($1, $2, $3, $4, $5)
-RETURNING id, user_id, type, title, body, metadata, read_at, created_at
+INSERT INTO notifications (
+  user_id,
+  type,
+  title,
+  body,
+  metadata
+) VALUES (
+  $1,
+  $2,
+  $3,
+  $4,
+  $5
+) RETURNING id, user_id, type, title, body, metadata, read_at, created_at
 `
 
 type CreateNotificationParams struct {
@@ -95,11 +105,9 @@ func (q *Queries) GetUnreadNotificationCount(ctx context.Context, userID uuid.UU
 }
 
 const listNotifications = `-- name: ListNotifications :many
-SELECT id, user_id, type, title, body, metadata, read_at, created_at
-FROM notifications
+SELECT id, user_id, type, title, body, metadata, read_at, created_at FROM notifications
 WHERE user_id = $1
-ORDER BY created_at DESC
-LIMIT $3 OFFSET $2
+ORDER BY created_at DESC LIMIT $3 OFFSET $2
 `
 
 type ListNotificationsParams struct {
@@ -138,7 +146,8 @@ func (q *Queries) ListNotifications(ctx context.Context, arg ListNotificationsPa
 }
 
 const markAllNotificationsRead = `-- name: MarkAllNotificationsRead :exec
-UPDATE notifications SET read_at = NOW()
+UPDATE notifications
+SET read_at = NOW()
 WHERE user_id = $1 AND read_at IS NULL
 `
 
@@ -148,7 +157,8 @@ func (q *Queries) MarkAllNotificationsRead(ctx context.Context, userID uuid.UUID
 }
 
 const markNotificationRead = `-- name: MarkNotificationRead :exec
-UPDATE notifications SET read_at = NOW()
+UPDATE notifications
+SET read_at = NOW()
 WHERE id = $1 AND user_id = $2
 `
 

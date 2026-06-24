@@ -2,10 +2,6 @@ package shop
 
 import "errors"
 
-type ValidationError struct{ Message string }
-
-func (e *ValidationError) Error() string { return e.Message }
-
 var (
 	ErrProfileAlreadyComplete           = errors.New("profile is already complete")
 	ErrShopRegistrationAlreadySubmitted = errors.New("shop registration already submitted; check your registration status")

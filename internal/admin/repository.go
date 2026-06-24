@@ -29,165 +29,126 @@ func NewRepository(pool *pgxpool.Pool) Repository {
 }
 
 func (r *repository) ListRegistrations(ctx context.Context, status string, limit, offset int) ([]RegistrationListItem, int64, error) {
-	var total int64
-	if err := r.pool.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM shop_registrations sr
-		WHERE $1::text = '' OR sr.status::text = $1
-	`, status).Scan(&total); err != nil {
+	q := sqlc.New(r.pool)
+
+	total, err := q.CountShopRegistrations(ctx, status)
+	if err != nil {
 		return nil, 0, fmt.Errorf("count registrations: %w", err)
 	}
 
-	rows, err := r.pool.Query(ctx, `
-		SELECT
-			sr.id, sr.status::text, sr.submitted_at, sr.reviewed_at,
-			s.id, s.name,
-			u.id, u.full_name, COALESCE(u.email, '')
-		FROM shop_registrations sr
-		JOIN shops s ON s.id = sr.shop_id
-		JOIN users u ON u.id = sr.submitter_id
-		WHERE $1::text = '' OR sr.status::text = $1
-		ORDER BY sr.submitted_at DESC
-		LIMIT $2 OFFSET $3
-	`, status, limit, offset)
+	rows, err := q.ListShopRegistrations(ctx, sqlc.ListShopRegistrationsParams{
+		Status: status,
+		Lim:    int32(limit),
+		Off:    int32(offset),
+	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("list registrations: %w", err)
 	}
-	defer rows.Close()
 
-	var items []RegistrationListItem
-	for rows.Next() {
-		var item RegistrationListItem
-		var reviewedAt pgtype.Timestamptz
-		if err := rows.Scan(
-			&item.RegistrationID, &item.Status, &item.SubmittedAt, &reviewedAt,
-			&item.ShopID, &item.ShopName,
-			&item.OwnerID, &item.OwnerFullName, &item.OwnerEmail,
-		); err != nil {
-			return nil, 0, fmt.Errorf("scan registration row: %w", err)
+	items := make([]RegistrationListItem, 0, len(rows))
+	for _, row := range rows {
+		item := RegistrationListItem{
+			RegistrationID:       row.ID,
+			Status:               row.Status,
+			SubmittedAt:          row.SubmittedAt,
+			ShopID:               row.ShopID,
+			ShopName:             row.ShopName,
+			OwnerID:              row.OwnerID,
+			OwnerFullName:        row.OwnerFullName,
+			OwnerEmail:           row.OwnerEmail,
+			OwnerProfileImageURL: row.OwnerProfileImageUrl,
 		}
-		if reviewedAt.Valid {
-			t := reviewedAt.Time.UTC()
+		if row.ReviewedAt.Valid {
+			t := row.ReviewedAt.Time.UTC()
 			item.ReviewedAt = &t
 		}
 		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("iterate registrations: %w", err)
 	}
 	return items, total, nil
 }
 
 func (r *repository) GetRegistrationDetail(ctx context.Context, registrationID uuid.UUID) (*RegistrationDetail, error) {
-	var d RegistrationDetail
-	var reviewedAt pgtype.Timestamptz
-	err := r.pool.QueryRow(ctx, `
-		SELECT
-			sr.id, sr.status::text, COALESCE(sr.rejection_reason, ''),
-			sr.submitted_at, sr.reviewed_at,
-			s.id, s.name, s.status::text,
-			COALESCE(s.description, ''), s.address_line,
-			COALESCE(ST_X(s.location::geometry), 0)::float8,
-			COALESCE(ST_Y(s.location::geometry), 0)::float8,
-			s.service_mode::text,
-			COALESCE(s.profile_image_url, ''), COALESCE(s.cover_image_url, ''),
-			s.created_at,
-			u.id, u.full_name,
-			COALESCE(u.email, ''), COALESCE(u.phone_number, '')
-		FROM shop_registrations sr
-		JOIN shops s ON s.id = sr.shop_id
-		JOIN users u ON u.id = sr.submitter_id
-		WHERE sr.id = $1
-	`, registrationID).Scan(
-		&d.RegistrationID, &d.Status, &d.RejectionReason,
-		&d.SubmittedAt, &reviewedAt,
-		&d.Shop.ID, &d.Shop.Name, &d.Shop.Status,
-		&d.Shop.Description, &d.Shop.AddressLine,
-		&d.Shop.Longitude, &d.Shop.Latitude,
-		&d.Shop.ServiceMode,
-		&d.Shop.ProfileImageURL, &d.Shop.CoverImageURL,
-		&d.Shop.CreatedAt,
-		&d.Owner.ID, &d.Owner.FullName,
-		&d.Owner.Email, &d.Owner.PhoneNumber,
-	)
+	q := sqlc.New(r.pool)
+
+	row, err := q.GetShopRegistrationDetail(ctx, registrationID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRegistrationNotFound
 		}
 		return nil, fmt.Errorf("get registration detail: %w", err)
 	}
-	if reviewedAt.Valid {
-		t := reviewedAt.Time.UTC()
+
+	d := &RegistrationDetail{
+		RegistrationID:  row.ID,
+		Status:          row.Status,
+		RejectionReason: row.RejectionReason,
+		SubmittedAt:     row.SubmittedAt,
+		Shop: ShopInfo{
+			ID:              row.ShopID,
+			Name:            row.ShopName,
+			Status:          row.ShopStatus,
+			Description:     row.ShopDescription,
+			AddressLine:     row.AddressLine,
+			Latitude:        row.Latitude,
+			Longitude:       row.Longitude,
+			ServiceMode:     row.ServiceMode,
+			ProfileImageURL: row.ShopProfileImageUrl,
+			CoverImageURL:   row.ShopCoverImageUrl,
+			CreatedAt:       row.ShopCreatedAt,
+			Contacts:        []ContactEntry{},
+			OperatingHours:  []OperatingHourEntry{},
+			Categories:      []CategoryEntry{},
+		},
+		Owner: OwnerInfo{
+			ID:              row.OwnerID,
+			FullName:        row.OwnerFullName,
+			Email:           row.OwnerEmail,
+			PhoneNumber:     row.OwnerPhoneNumber,
+			ProfileImageURL: row.OwnerProfileImageUrl,
+		},
+	}
+	if row.ReviewedAt.Valid {
+		t := row.ReviewedAt.Time.UTC()
 		d.ReviewedAt = &t
 	}
 
-	d.Shop.Contacts = []ContactEntry{}
-	contactRows, err := r.pool.Query(ctx, `
-		SELECT id, type::text, COALESCE(label, ''), value, sort_order
-		FROM shop_contacts WHERE shop_id = $1 ORDER BY sort_order
-	`, d.Shop.ID)
+	contactRows, err := q.ListShopContacts(ctx, d.Shop.ID)
 	if err != nil {
 		return nil, fmt.Errorf("query contacts: %w", err)
 	}
-	defer contactRows.Close()
-	for contactRows.Next() {
-		var c ContactEntry
-		if err := contactRows.Scan(&c.ID, &c.Type, &c.Label, &c.Value, &c.SortOrder); err != nil {
-			return nil, fmt.Errorf("scan contact: %w", err)
-		}
-		d.Shop.Contacts = append(d.Shop.Contacts, c)
-	}
-	if err := contactRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate contacts: %w", err)
+	for _, c := range contactRows {
+		d.Shop.Contacts = append(d.Shop.Contacts, ContactEntry{
+			ID:        c.ID,
+			Type:      c.Type,
+			Label:     c.Label,
+			Value:     c.Value,
+			SortOrder: c.SortOrder,
+		})
 	}
 
-	d.Shop.OperatingHours = []OperatingHourEntry{}
-	hourRows, err := r.pool.Query(ctx, `
-		SELECT id, day_of_week, is_closed, open_time, close_time
-		FROM shop_operating_hours WHERE shop_id = $1 ORDER BY day_of_week
-	`, d.Shop.ID)
+	hourRows, err := q.ListShopOperatingHours(ctx, d.Shop.ID)
 	if err != nil {
 		return nil, fmt.Errorf("query operating hours: %w", err)
 	}
-	defer hourRows.Close()
-	for hourRows.Next() {
-		var h OperatingHourEntry
-		var openTime, closeTime pgtype.Time
-		if err := hourRows.Scan(&h.ID, &h.DayOfWeek, &h.IsClosed, &openTime, &closeTime); err != nil {
-			return nil, fmt.Errorf("scan operating hour: %w", err)
-		}
-		h.OpenTime = formatTime(openTime)
-		h.CloseTime = formatTime(closeTime)
-		d.Shop.OperatingHours = append(d.Shop.OperatingHours, h)
-	}
-	if err := hourRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate operating hours: %w", err)
+	for _, h := range hourRows {
+		d.Shop.OperatingHours = append(d.Shop.OperatingHours, OperatingHourEntry{
+			ID:        h.ID,
+			DayOfWeek: h.DayOfWeek,
+			IsClosed:  h.IsClosed,
+			OpenTime:  formatTime(h.OpenTime),
+			CloseTime: formatTime(h.CloseTime),
+		})
 	}
 
-	d.Shop.Categories = []CategoryEntry{}
-	catRows, err := r.pool.Query(ctx, `
-		SELECT c.id, c.name
-		FROM shop_categories sc
-		JOIN categories c ON c.id = sc.category_id
-		WHERE sc.shop_id = $1
-		ORDER BY c.name
-	`, d.Shop.ID)
+	catRows, err := q.GetShopCategories(ctx, d.Shop.ID)
 	if err != nil {
 		return nil, fmt.Errorf("query categories: %w", err)
 	}
-	defer catRows.Close()
-	for catRows.Next() {
-		var cat CategoryEntry
-		if err := catRows.Scan(&cat.ID, &cat.Name); err != nil {
-			return nil, fmt.Errorf("scan category: %w", err)
-		}
-		d.Shop.Categories = append(d.Shop.Categories, cat)
-	}
-	if err := catRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate categories: %w", err)
+	for _, c := range catRows {
+		d.Shop.Categories = append(d.Shop.Categories, CategoryEntry{ID: c.ID, Name: c.Name})
 	}
 
-	return &d, nil
+	return d, nil
 }
 
 func (r *repository) ApproveRegistration(ctx context.Context, input ReviewInput) (*ReviewNotifyData, error) {
@@ -195,18 +156,13 @@ func (r *repository) ApproveRegistration(ctx context.Context, input ReviewInput)
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(ctx) //nolint:errcheck
+	q := sqlc.New(tx)
 
-	var shopID, submitterID uuid.UUID
-	err = tx.QueryRow(ctx, `
-		UPDATE shop_registrations
-		SET status          = 'approved'::registration_status,
-		    reviewer_id     = $2,
-		    rejection_reason = NULL,
-		    reviewed_at     = NOW()
-		WHERE id = $1 AND status = 'pending'::registration_status
-		RETURNING shop_id, submitter_id
-	`, input.RegistrationID, input.ReviewerID).Scan(&shopID, &submitterID)
+	result, err := q.ApproveShopRegistration(ctx, sqlc.ApproveShopRegistrationParams{
+		ID:         input.RegistrationID,
+		ReviewerID: pgtype.UUID{Bytes: input.ReviewerID, Valid: true},
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, r.classifyMissing(ctx, input.RegistrationID)
@@ -214,18 +170,18 @@ func (r *repository) ApproveRegistration(ctx context.Context, input ReviewInput)
 		return nil, fmt.Errorf("approve registration: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE shops SET status = 'approved'::shop_status, updated_at = NOW() WHERE id = $1
-	`, shopID); err != nil {
+	if err := q.SetShopStatus(ctx, sqlc.SetShopStatusParams{
+		ID:     result.ShopID,
+		Status: sqlc.ShopStatusApproved,
+	}); err != nil {
 		return nil, fmt.Errorf("update shop status: %w", err)
 	}
 
-	data, err := r.buildNotifyData(ctx, tx, submitterID, shopID, input.RegistrationID)
+	data, err := r.buildNotifyData(ctx, q, result.SubmitterID, result.ShopID, input.RegistrationID)
 	if err != nil {
 		return nil, err
 	}
 
-	q := sqlc.New(tx)
 	metadata := []byte(fmt.Sprintf(`{"registration_id":%q,"shop_name":%q}`, input.RegistrationID, data.ShopName))
 	if _, err := q.CreateNotification(ctx, sqlc.CreateNotificationParams{
 		UserID:   data.OwnerID,
@@ -248,18 +204,14 @@ func (r *repository) RejectRegistration(ctx context.Context, input ReviewInput) 
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(ctx) //nolint:errcheck
+	q := sqlc.New(tx)
 
-	var shopID, submitterID uuid.UUID
-	err = tx.QueryRow(ctx, `
-		UPDATE shop_registrations
-		SET status           = 'rejected'::registration_status,
-		    reviewer_id      = $2,
-		    rejection_reason = $3,
-		    reviewed_at      = NOW()
-		WHERE id = $1 AND status = 'pending'::registration_status
-		RETURNING shop_id, submitter_id
-	`, input.RegistrationID, input.ReviewerID, input.Reason).Scan(&shopID, &submitterID)
+	result, err := q.RejectShopRegistration(ctx, sqlc.RejectShopRegistrationParams{
+		ID:              input.RegistrationID,
+		ReviewerID:      pgtype.UUID{Bytes: input.ReviewerID, Valid: true},
+		RejectionReason: pgtype.Text{String: input.Reason, Valid: true},
+	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, r.classifyMissing(ctx, input.RegistrationID)
@@ -267,18 +219,18 @@ func (r *repository) RejectRegistration(ctx context.Context, input ReviewInput) 
 		return nil, fmt.Errorf("reject registration: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, `
-		UPDATE shops SET status = 'rejected'::shop_status, updated_at = NOW() WHERE id = $1
-	`, shopID); err != nil {
+	if err := q.SetShopStatus(ctx, sqlc.SetShopStatusParams{
+		ID:     result.ShopID,
+		Status: sqlc.ShopStatusRejected,
+	}); err != nil {
 		return nil, fmt.Errorf("update shop status: %w", err)
 	}
 
-	data, err := r.buildNotifyData(ctx, tx, submitterID, shopID, input.RegistrationID)
+	data, err := r.buildNotifyData(ctx, q, result.SubmitterID, result.ShopID, input.RegistrationID)
 	if err != nil {
 		return nil, err
 	}
 
-	q := sqlc.New(tx)
 	metadata := []byte(fmt.Sprintf(`{"registration_id":%q,"shop_name":%q}`, input.RegistrationID, data.ShopName))
 	if _, err := q.CreateNotification(ctx, sqlc.CreateNotificationParams{
 		UserID:   data.OwnerID,
@@ -296,23 +248,25 @@ func (r *repository) RejectRegistration(ctx context.Context, input ReviewInput) 
 	return data, nil
 }
 
-// buildNotifyData fetches owner info and shop name inside an open transaction.
 func (r *repository) buildNotifyData(
 	ctx context.Context,
-	tx pgx.Tx,
+	q *sqlc.Queries,
 	submitterID, shopID, registrationID uuid.UUID,
 ) (*ReviewNotifyData, error) {
-	data := &ReviewNotifyData{RegistrationID: registrationID}
-	var ownerEmail pgtype.Text
-	if err := tx.QueryRow(ctx, `
-		SELECT u.id, u.full_name, u.email, s.name
-		FROM users u, shops s
-		WHERE u.id = $1 AND s.id = $2
-	`, submitterID, shopID).Scan(&data.OwnerID, &data.OwnerName, &ownerEmail, &data.ShopName); err != nil {
+	row, err := q.GetOwnerAndShopName(ctx, sqlc.GetOwnerAndShopNameParams{
+		OwnerID: submitterID,
+		ShopID:  shopID,
+	})
+	if err != nil {
 		return nil, fmt.Errorf("get owner and shop: %w", err)
 	}
-	data.OwnerEmail = ownerEmail.String
-	return data, nil
+	return &ReviewNotifyData{
+		RegistrationID: registrationID,
+		OwnerID:        row.ID,
+		OwnerName:      row.FullName,
+		OwnerEmail:     row.Email,
+		ShopName:       row.ShopName,
+	}, nil
 }
 
 func formatTime(t pgtype.Time) string {
@@ -325,12 +279,8 @@ func formatTime(t pgtype.Time) string {
 	return fmt.Sprintf("%02d:%02d", h, m)
 }
 
-// classifyMissing distinguishes "not found" from "not pending" after an UPDATE returns 0 rows.
 func (r *repository) classifyMissing(ctx context.Context, registrationID uuid.UUID) error {
-	var exists bool
-	_ = r.pool.QueryRow(ctx,
-		"SELECT EXISTS(SELECT 1 FROM shop_registrations WHERE id = $1)", registrationID,
-	).Scan(&exists)
+	exists, _ := sqlc.New(r.pool).ShopRegistrationExists(ctx, registrationID)
 	if !exists {
 		return ErrRegistrationNotFound
 	}

@@ -4,6 +4,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
+	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/db"
 	"github.com/ChanreachTry/mending-backend/internal/email"
 	"github.com/ChanreachTry/mending-backend/internal/middleware"
@@ -15,11 +16,12 @@ func RegisterRoutes(
 	database *db.DB,
 	hub *notification.Hub,
 	mailer *email.Mailer,
+	srv *config.ServerConfig,
 	logger *zap.Logger,
 	requireAuth gin.HandlerFunc,
 ) {
 	repo := NewRepository(database.Pool())
-	svc := NewService(repo, hub, mailer, logger)
+	svc := NewService(repo, hub, mailer, srv, logger)
 	h := NewHandler(svc, logger)
 
 	requireAdmin := middleware.RequireRole("admin")
