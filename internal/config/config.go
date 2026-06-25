@@ -44,6 +44,7 @@ type ServerConfig struct {
 	ShutdownTimeout time.Duration `env:"SERVER_SHUTDOWN_TIMEOUT" envDefault:"15s"`
 	AllowedOrigins  []string      `env:"ALLOWED_ORIGINS" envSeparator:","`
 	FrontendURL     string        `env:"FRONTEND_URL" envDefault:"http://localhost:3000"`
+	AdminURL        string        `env:"ADMIN_URL" envDefault:""`
 	CookieDomain    string        `env:"COOKIE_DOMAIN" envDefault:""`
 }
 

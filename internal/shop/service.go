@@ -734,7 +734,11 @@ func (s *service) sendAdminEmails(admins []AdminUser, shopName, registrationID s
 		subject = "Shop Registration Re-submitted: " + shopName
 	}
 
-	reviewURL := fmt.Sprintf("%s/admin/requests/%s", s.srv.FrontendURL, registrationID)
+	adminBase := s.srv.AdminURL
+	if adminBase == "" {
+		adminBase = s.srv.FrontendURL
+	}
+	reviewURL := fmt.Sprintf("%s/admin/requests/%s", adminBase, registrationID)
 
 	body := template.HTML(fmt.Sprintf(`
 <p>Hi there,</p>
