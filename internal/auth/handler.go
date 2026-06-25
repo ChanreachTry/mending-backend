@@ -302,8 +302,9 @@ func (h *Handler) refresh(c *gin.Context) {
 			Value:    result.RefreshToken,
 			MaxAge:   int(h.cfg.Auth.RefreshTokenTTL.Seconds()),
 			Path:     tokenCookiePath,
-			Secure:   h.isSecure(),
+			Secure:   h.isSecure(c),
 			HttpOnly: true,
+			Domain: h.cookieDomain(),
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
@@ -395,8 +396,12 @@ func (h *Handler) cleanupPendingCodes() {
 	}
 }
 
-func (h *Handler) isSecure() bool {
-	return h.cfg.Server.Env == "production"
+func (h *Handler) isSecure(c *gin.Context) bool {
+	return c.GetHeader("X-Forwarded-Proto") == "https" || h.cfg.Server.Env == "production"
+}
+
+func (h *Handler) cookieDomain() string {
+	return h.cfg.Server.CookieDomain
 }
 
 func (h *Handler) setTokenCookies(c *gin.Context, accessToken, refreshToken string) {
@@ -405,8 +410,9 @@ func (h *Handler) setTokenCookies(c *gin.Context, accessToken, refreshToken stri
 		Value:    accessToken,
 		MaxAge:   int(h.cfg.Auth.AccessTokenTTL.Seconds()),
 		Path:     tokenCookiePath,
-		Secure:   h.isSecure(),
+		Secure:   h.isSecure(c),
 		HttpOnly: true,
+		Domain: h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 	http.SetCookie(c.Writer, &http.Cookie{
@@ -414,8 +420,9 @@ func (h *Handler) setTokenCookies(c *gin.Context, accessToken, refreshToken stri
 		Value:    refreshToken,
 		MaxAge:   int(h.cfg.Auth.RefreshTokenTTL.Seconds()),
 		Path:     tokenCookiePath,
-		Secure:   h.isSecure(),
+		Secure:   h.isSecure(c),
 		HttpOnly: true,
+		Domain: h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -426,8 +433,9 @@ func (h *Handler) updateAccessCookie(c *gin.Context, accessToken string) {
 		Value:    accessToken,
 		MaxAge:   int(h.cfg.Auth.AccessTokenTTL.Seconds()),
 		Path:     tokenCookiePath,
-		Secure:   h.isSecure(),
+		Secure:   h.isSecure(c),
 		HttpOnly: true,
+		Domain: h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -439,8 +447,9 @@ func (h *Handler) clearTokenCookies(c *gin.Context) {
 			Value:    "",
 			MaxAge:   -1,
 			Path:     tokenCookiePath,
-			Secure:   h.isSecure(),
+			Secure:   h.isSecure(c),
 			HttpOnly: true,
+			Domain: h.cookieDomain(),
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
@@ -452,8 +461,9 @@ func (h *Handler) setOAuthCookies(c *gin.Context, name, value string) {
 		Value:    value,
 		MaxAge:   oauthCookieTTL,
 		Path:     oauthCookiePath,
-		Secure:   h.isSecure(),
+		Secure:   h.isSecure(c),
 		HttpOnly: true,
+		Domain: h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -464,8 +474,9 @@ func (h *Handler) clearOAuthCookies(c *gin.Context, name string) {
 		Value:    "",
 		MaxAge:   -1,
 		Path:     oauthCookiePath,
-		Secure:   h.isSecure(),
+		Secure:   h.isSecure(c),
 		HttpOnly: true,
+		Domain: h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
