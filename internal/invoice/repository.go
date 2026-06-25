@@ -170,6 +170,36 @@ func (r *repository) recalcTotals(ctx context.Context, tx pgx.Tx, invoiceID uuid
 	return err
 }
 
+// syncAddonBookingServices replaces the is_addon=true booking_services rows
+// with one row per invoice item that has no matching original (is_addon=false)
+// service by name. Must be called inside an open transaction, after invoice
+// items have been written.
+func (r *repository) syncAddonBookingServices(ctx context.Context, tx pgx.Tx, bookingID, invoiceID uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM booking_services WHERE booking_id = $1 AND is_addon = true
+	`, bookingID); err != nil {
+		return fmt.Errorf("clear addon booking services: %w", err)
+	}
+
+	_, err := tx.Exec(ctx, `
+		INSERT INTO booking_services
+		    (booking_id, service_name, pricing_mode, min_price, service_type, quantity, estimated_duration, is_addon)
+		SELECT $1, ii.name, 'fixed'::pricing_mode, GREATEST(ii.unit_price, 0), 'repair'::service_type, ii.quantity, 1, true
+		FROM invoice_items ii
+		WHERE ii.invoice_id = $2
+		  AND NOT EXISTS (
+		      SELECT 1 FROM booking_services bs
+		      WHERE bs.booking_id = $1
+		        AND bs.is_addon = false
+		        AND LOWER(bs.service_name) = LOWER(ii.name)
+		  )
+	`, bookingID, invoiceID)
+	if err != nil {
+		return fmt.Errorf("sync addon booking services: %w", err)
+	}
+	return nil
+}
+
 // ReplaceItems atomically clears all existing line items and re-inserts the
 // given list, sets the discount, and recalculates totals — used by the
 // shop-owner invoice editor, which always submits its full draft rather than
@@ -207,6 +237,10 @@ func (r *repository) ReplaceItems(ctx context.Context, bookingID uuid.UUID, item
 
 	if err := r.recalcTotals(ctx, tx, invoiceID); err != nil {
 		return nil, fmt.Errorf("recalc totals: %w", err)
+	}
+
+	if err := r.syncAddonBookingServices(ctx, tx, bookingID, invoiceID); err != nil {
+		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -289,6 +323,10 @@ func (r *repository) ReplaceItemsAsTechnician(ctx context.Context, bookingID uui
 
 	if err := r.recalcTotals(ctx, tx, invoiceID); err != nil {
 		return nil, fmt.Errorf("recalc totals: %w", err)
+	}
+
+	if err := r.syncAddonBookingServices(ctx, tx, bookingID, invoiceID); err != nil {
+		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
