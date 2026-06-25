@@ -27,6 +27,7 @@ func New(ctx context.Context, cfg *config.DatabaseConfig) (*DB, error) {
 	config.MaxConnIdleTime = cfg.MaxIdleTime
 
 	config.ConnConfig.ConnectTimeout = 10 * time.Second
+	config.ConnConfig.RuntimeParams["timezone"] = "Asia/Bangkok"
 
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
