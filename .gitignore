@@ -27,6 +27,9 @@ go.work.sum
 # env file
 .env
 
+# load-test seed manifest + minted JWTs (sensitive, regenerate via cmd/loadtest-*)
+/loadtest/
+
 # Editor/IDE
 # .idea/
 # .vscode/
