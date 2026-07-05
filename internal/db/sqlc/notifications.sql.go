@@ -15,6 +15,7 @@ import (
 const createNotification = `-- name: CreateNotification :one
 INSERT INTO notifications (
   user_id,
+  role,
   type,
   title,
   body,
@@ -24,12 +25,14 @@ INSERT INTO notifications (
   $2,
   $3,
   $4,
-  $5
-) RETURNING id, user_id, type, title, body, metadata, read_at, created_at
+  $5,
+  $6
+) RETURNING id, user_id, role, type, title, body, metadata, read_at, created_at
 `
 
 type CreateNotificationParams struct {
 	UserID   uuid.UUID `json:"user_id"`
+	Role     string    `json:"role"`
 	Type     string    `json:"type"`
 	Title    string    `json:"title"`
 	Body     string    `json:"body"`
@@ -39,6 +42,7 @@ type CreateNotificationParams struct {
 func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error) {
 	row := q.db.QueryRow(ctx, createNotification,
 		arg.UserID,
+		arg.Role,
 		arg.Type,
 		arg.Title,
 		arg.Body,
@@ -48,6 +52,7 @@ func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotification
 	err := row.Scan(
 		&i.ID,
 		&i.UserID,
+		&i.Role,
 		&i.Type,
 		&i.Title,
 		&i.Body,
@@ -94,30 +99,41 @@ func (q *Queries) GetAdminUsers(ctx context.Context) ([]GetAdminUsersRow, error)
 
 const getUnreadNotificationCount = `-- name: GetUnreadNotificationCount :one
 SELECT COUNT(*) FROM notifications
-WHERE user_id = $1 AND read_at IS NULL
+WHERE user_id = $1 AND role = $2 AND read_at IS NULL
 `
 
-func (q *Queries) GetUnreadNotificationCount(ctx context.Context, userID uuid.UUID) (int64, error) {
-	row := q.db.QueryRow(ctx, getUnreadNotificationCount, userID)
+type GetUnreadNotificationCountParams struct {
+	UserID uuid.UUID `json:"user_id"`
+	Role   string    `json:"role"`
+}
+
+func (q *Queries) GetUnreadNotificationCount(ctx context.Context, arg GetUnreadNotificationCountParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getUnreadNotificationCount, arg.UserID, arg.Role)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
 }
 
 const listNotifications = `-- name: ListNotifications :many
-SELECT id, user_id, type, title, body, metadata, read_at, created_at FROM notifications
-WHERE user_id = $1
-ORDER BY created_at DESC LIMIT $3 OFFSET $2
+SELECT id, user_id, role, type, title, body, metadata, read_at, created_at FROM notifications
+WHERE user_id = $1 AND role = $2
+ORDER BY created_at DESC LIMIT $4 OFFSET $3
 `
 
 type ListNotificationsParams struct {
 	UserID uuid.UUID `json:"user_id"`
+	Role   string    `json:"role"`
 	Off    int32     `json:"off"`
 	Lim    int32     `json:"lim"`
 }
 
 func (q *Queries) ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error) {
-	rows, err := q.db.Query(ctx, listNotifications, arg.UserID, arg.Off, arg.Lim)
+	rows, err := q.db.Query(ctx, listNotifications,
+		arg.UserID,
+		arg.Role,
+		arg.Off,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +144,7 @@ func (q *Queries) ListNotifications(ctx context.Context, arg ListNotificationsPa
 		if err := rows.Scan(
 			&i.ID,
 			&i.UserID,
+			&i.Role,
 			&i.Type,
 			&i.Title,
 			&i.Body,
@@ -148,26 +165,32 @@ func (q *Queries) ListNotifications(ctx context.Context, arg ListNotificationsPa
 const markAllNotificationsRead = `-- name: MarkAllNotificationsRead :exec
 UPDATE notifications
 SET read_at = NOW()
-WHERE user_id = $1 AND read_at IS NULL
+WHERE user_id = $1 AND role = $2 AND read_at IS NULL
 `
 
-func (q *Queries) MarkAllNotificationsRead(ctx context.Context, userID uuid.UUID) error {
-	_, err := q.db.Exec(ctx, markAllNotificationsRead, userID)
+type MarkAllNotificationsReadParams struct {
+	UserID uuid.UUID `json:"user_id"`
+	Role   string    `json:"role"`
+}
+
+func (q *Queries) MarkAllNotificationsRead(ctx context.Context, arg MarkAllNotificationsReadParams) error {
+	_, err := q.db.Exec(ctx, markAllNotificationsRead, arg.UserID, arg.Role)
 	return err
 }
 
 const markNotificationRead = `-- name: MarkNotificationRead :exec
 UPDATE notifications
 SET read_at = NOW()
-WHERE id = $1 AND user_id = $2
+WHERE id = $1 AND user_id = $2 AND role = $3
 `
 
 type MarkNotificationReadParams struct {
 	ID     uuid.UUID `json:"id"`
 	UserID uuid.UUID `json:"user_id"`
+	Role   string    `json:"role"`
 }
 
 func (q *Queries) MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error {
-	_, err := q.db.Exec(ctx, markNotificationRead, arg.ID, arg.UserID)
+	_, err := q.db.Exec(ctx, markNotificationRead, arg.ID, arg.UserID, arg.Role)
 	return err
 }

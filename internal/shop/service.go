@@ -704,6 +704,7 @@ func (s *service) notifyAdminsOfRegistration(result RegistrationResult, resubmis
 
 	event := notification.Event{
 		ID:       result.RegistrationID.String(),
+		Role:     "admin",
 		Type:     "shop_registration",
 		Title:    "New Shop Registration",
 		Body:     fmt.Sprintf("'%s' has %s a registration request.", result.ShopName, verb),

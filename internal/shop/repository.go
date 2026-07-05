@@ -559,6 +559,7 @@ func (r *repository) submitRegistration(ctx context.Context, q *sqlc.Queries, sh
 	for _, admin := range admins {
 		if _, err := q.CreateNotification(ctx, sqlc.CreateNotificationParams{
 			UserID:   admin.ID,
+			Role:     "admin",
 			Type:     "shop_registration",
 			Title:    notifTitle,
 			Body:     notifBody,

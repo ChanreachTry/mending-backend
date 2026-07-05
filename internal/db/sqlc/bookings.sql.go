@@ -48,7 +48,6 @@ SELECT EXISTS(
       AND shop_id = $2
       AND scheduled_time = $3
       AND status NOT IN ('rejected', 'cancelled')
-      AND created_at > NOW() - INTERVAL '30 seconds'
 ) AS duplicate
 `
 
@@ -58,8 +57,9 @@ type CheckDuplicateBookingRequestParams struct {
 	ScheduledTime time.Time `json:"scheduled_time"`
 }
 
-// True if this customer already submitted an equivalent (not yet
-// rejected/cancelled) booking for this shop+time in the last 30 seconds.
+// True if this customer already submitted an equivalent active booking for
+// this shop+time. This prevents late client retries from creating duplicates
+// after a slow image upload succeeds but the browser misses the response.
 func (q *Queries) CheckDuplicateBookingRequest(ctx context.Context, arg CheckDuplicateBookingRequestParams) (bool, error) {
 	row := q.db.QueryRow(ctx, checkDuplicateBookingRequest, arg.CustomerID, arg.ShopID, arg.ScheduledTime)
 	var duplicate bool

@@ -19,6 +19,7 @@ import (
 type Service interface {
 	// Customer operations
 	GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date time.Time, durationMins int, excludeBookingID uuid.UUID, minLeadMinutes int, localNowMinutes int, slotIntervalMins int) ([]time.Time, error)
+	PrecheckCreateBooking(ctx context.Context, input CreateBookingInput) (CreateBookingInput, error)
 	CreateBooking(ctx context.Context, input CreateBookingInput) (*BookingDetail, error)
 	ListMyBookings(ctx context.Context, customerID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error)
 	GetMyBooking(ctx context.Context, customerID, bookingID uuid.UUID) (*BookingDetail, error)
@@ -48,7 +49,7 @@ type Service interface {
 
 // minBookingLeadTime is the minimum time between now and a booking's
 // scheduled_time, enforced both at creation and when listing available slots.
-const minBookingLeadTime = 20 * time.Minute
+const minBookingLeadTime = 15 * time.Minute
 
 type service struct {
 	repo   Repository
@@ -102,7 +103,7 @@ func (s *service) notifyLive(userID uuid.UUID, event notification.Event) {
 }
 
 func (s *service) notify(userID uuid.UUID, event notification.Event) {
-	if err := s.repo.CreateNotification(context.Background(), userID, event.Type, event.Title, event.Body, event.Metadata); err != nil {
+	if err := s.repo.CreateNotification(context.Background(), userID, event.Role, event.Type, event.Title, event.Body, event.Metadata); err != nil {
 		s.logger.Error("failed to persist notification",
 			zap.String("user_id", userID.String()),
 			zap.String("type", event.Type),
@@ -118,55 +119,70 @@ func (s *service) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date 
 	return s.repo.GetAvailableSlots(ctx, shopID, date, durationMins, excludeBookingID, minLeadMinutes, localNowMinutes, slotIntervalMins)
 }
 
-func (s *service) CreateBooking(ctx context.Context, input CreateBookingInput) (*BookingDetail, error) {
+func (s *service) PrecheckCreateBooking(ctx context.Context, input CreateBookingInput) (CreateBookingInput, error) {
+	return s.validateCreateBooking(ctx, input, true)
+}
+
+// validateCreateBooking runs every create-booking validation. checkLeadTime
+// controls whether the scheduled_time-vs-now lead time check runs: the
+// handler's first call (before uploading issue images to object storage)
+// always passes true, but CreateBooking's internal re-validation (which runs
+// *after* that upload, which can take real time on a slow connection) passes
+// false — otherwise a submission that was comfortably within the 15-minute
+// lead when the customer hit submit could get rejected purely because the
+// object-storage upload ate into the buffer, not because the customer was
+// actually late.
+func (s *service) validateCreateBooking(ctx context.Context, input CreateBookingInput, checkLeadTime bool) (CreateBookingInput, error) {
 	if _, err := validation.ValidateBookingType(string(input.Type)); err != nil {
-		return nil, err
+		return input, err
 	}
-	if err := validation.ValidateFutureTime(input.ScheduledTime, "scheduled_time", minBookingLeadTime, "20 minutes"); err != nil {
-		return nil, err
+	if checkLeadTime {
+		if err := validation.ValidateFutureTime(input.ScheduledTime, "scheduled_time", minBookingLeadTime, "15 minutes"); err != nil {
+			return input, err
+		}
 	}
 	validatedServices, err := validation.ValidateBookingServices(input.Services)
 	if err != nil {
-		return nil, err
+		return input, err
 	}
 	input.Services = validatedServices
 	normalizedAddress, err := validation.ValidateOnSiteAddress(string(input.Type), input.AddressLine, input.Latitude, input.Longitude)
 	if err != nil {
-		return nil, err
+		return input, err
 	}
 	input.AddressLine = normalizedAddress
 	normalizedPhone, err := validation.ValidatePhoneNumber(input.PhoneNumber)
 	if err != nil {
-		return nil, err
+		return input, err
 	}
 	input.PhoneNumber = normalizedPhone
 	normalizedNote, err := validation.ValidateBookingDescription(input.CustomerNote)
 	if err != nil {
-		return nil, err
+		return input, err
 	}
 	input.CustomerNote = normalizedNote
 	totalQuantity := validation.TotalServiceQuantity(input.Services)
 	if err := validation.ValidateBookingImageCount(len(input.ImageURLs), totalQuantity); err != nil {
-		return nil, err
+		return input, err
 	}
 
 	ownerID, shopStatus, err := s.repo.GetShopOwnerAndStatus(ctx, input.ShopID)
 	if err != nil {
-		return nil, err
+		return input, err
 	}
 	if shopStatus != "approved" {
-		return nil, ErrShopNotApproved
+		return input, ErrShopNotApproved
 	}
 	if ownerID == input.CustomerID {
-		return nil, ErrCannotBookOwnShop
+		return input, ErrCannotBookOwnShop
 	}
 
 	hasTechnician, err := s.repo.ShopHasActiveTechnician(ctx, input.ShopID)
 	if err != nil {
-		return nil, fmt.Errorf("check shop technicians: %w", err)
+		return input, fmt.Errorf("check shop technicians: %w", err)
 	}
 	if !hasTechnician {
-		return nil, ErrShopHasNoTechnicians
+		return input, ErrShopHasNoTechnicians
 	}
 
 	// Collect unique service IDs for DB fetch.
@@ -181,10 +197,10 @@ func (s *service) CreateBooking(ctx context.Context, input CreateBookingInput) (
 
 	services, err := s.repo.GetServicesForShop(ctx, input.ShopID, svcIDs)
 	if err != nil {
-		return nil, fmt.Errorf("fetch services: %w", err)
+		return input, fmt.Errorf("fetch services: %w", err)
 	}
 	if len(services) != len(svcIDs) {
-		return nil, ErrServiceNotFound
+		return input, ErrServiceNotFound
 	}
 
 	svcByID := make(map[uuid.UUID]shopService, len(services))
@@ -194,10 +210,37 @@ func (s *service) CreateBooking(ctx context.Context, input CreateBookingInput) (
 	for _, si := range input.Services {
 		mode := svcByID[si.ServiceID].serviceMode
 		if mode != "both" && mode != string(input.Type) {
-			return nil, &validation.ValidationError{
+			return input, &validation.ValidationError{
 				Message: fmt.Sprintf("service %q is not available for %s bookings", svcByID[si.ServiceID].name, input.Type),
 			}
 		}
+	}
+
+	if err := s.repo.CheckCreateBookingAllowed(ctx, input); err != nil {
+		return input, err
+	}
+
+	return input, nil
+}
+
+func (s *service) CreateBooking(ctx context.Context, input CreateBookingInput) (*BookingDetail, error) {
+	input, err := s.validateCreateBooking(ctx, input, false)
+	if err != nil {
+		return nil, err
+	}
+
+	svcIDSet := make(map[uuid.UUID]bool)
+	for _, si := range input.Services {
+		svcIDSet[si.ServiceID] = true
+	}
+	svcIDs := make([]uuid.UUID, 0, len(svcIDSet))
+	for id := range svcIDSet {
+		svcIDs = append(svcIDs, id)
+	}
+
+	services, err := s.repo.GetServicesForShop(ctx, input.ShopID, svcIDs)
+	if err != nil {
+		return nil, fmt.Errorf("fetch services: %w", err)
 	}
 
 	detail, ownerUserID, err := s.repo.CreateBooking(ctx, input, services)
@@ -209,6 +252,7 @@ func (s *service) CreateBooking(ctx context.Context, input CreateBookingInput) (
 	// the live push is needed here — notify() would double-insert it.
 	s.notifyLive(ownerUserID, notification.Event{
 		ID:    detail.ID.String(),
+		Role:  "shop_owner",
 		Type:  "booking_created",
 		Title: "New Booking Request",
 		Body:  fmt.Sprintf("A new booking (%s) has been requested.", detail.Code),
@@ -662,6 +706,7 @@ func (s *service) CancelMyBooking(ctx context.Context, customerID, bookingID uui
 	}
 	s.notify(ownerUserID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "shop_owner",
 		Type:     "booking_cancelled",
 		Title:    "Booking Cancelled",
 		Body:     "A customer has cancelled their booking.",
@@ -686,6 +731,7 @@ func (s *service) RescheduleDirectly(ctx context.Context, customerID, bookingID 
 	}
 	s.notify(ownerUserID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "shop_owner",
 		Type:     "booking_rescheduled",
 		Title:    "Booking Rescheduled",
 		Body:     fmt.Sprintf("A customer rescheduled their booking to %s.", newTime.Format(time.RFC3339)),
@@ -725,6 +771,7 @@ func (s *service) CreateCustomerRescheduleRequest(ctx context.Context, customerI
 	}
 	s.notify(ownerUserID, notification.Event{
 		ID:    info.ID.String(),
+		Role:  "shop_owner",
 		Type:  "reschedule_requested",
 		Title: "Reschedule Request",
 		Body:  fmt.Sprintf("A customer has requested to reschedule booking %s.", detail.Code),
@@ -787,6 +834,7 @@ func (s *service) AdvanceTechnicianTaskStatus(ctx context.Context, taskID, techn
 	customerTitle, customerBody, ownerTitle, ownerBody := technicianStatusNotificationContent(newStatus, detail.Type, detail.Code)
 	s.notify(detail.CustomerID, notification.Event{
 		ID:       taskID.String(),
+		Role:     "customer",
 		Type:     eventType,
 		Title:    customerTitle,
 		Body:     customerBody,
@@ -794,6 +842,7 @@ func (s *service) AdvanceTechnicianTaskStatus(ctx context.Context, taskID, techn
 	})
 	s.notify(ownerUserID, notification.Event{
 		ID:       taskID.String(),
+		Role:     "shop_owner",
 		Type:     eventType,
 		Title:    ownerTitle,
 		Body:     ownerBody,
@@ -1019,6 +1068,7 @@ func (s *service) ConfirmBooking(ctx context.Context, ownerID, bookingID uuid.UU
 	}
 	s.notify(customerID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "customer",
 		Type:     "booking_confirmed",
 		Title:    "Booking Confirmed",
 		Body:     "Your booking has been confirmed by the shop.",
@@ -1047,6 +1097,7 @@ func (s *service) RejectBooking(ctx context.Context, ownerID, bookingID uuid.UUI
 	}
 	s.notify(customerID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "customer",
 		Type:     "booking_rejected",
 		Title:    "Booking Not Accepted",
 		Body:     fmt.Sprintf("Your booking was not accepted. Reason: %s", reason),
@@ -1075,6 +1126,7 @@ func (s *service) CancelShopBooking(ctx context.Context, ownerID, bookingID uuid
 	}
 	s.notify(customerID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "customer",
 		Type:     "booking_cancelled",
 		Title:    "Booking Cancelled",
 		Body:     fmt.Sprintf("Your booking has been cancelled by the shop. Reason: %s", reason),
@@ -1108,6 +1160,7 @@ func (s *service) AssignTechnician(ctx context.Context, ownerID, bookingID uuid.
 	for _, userID := range removedTechnicianUserIDs {
 		s.notify(userID, notification.Event{
 			ID:       bookingID.String(),
+			Role:     "technician",
 			Type:     "task_unassigned",
 			Title:    "Task Reassigned",
 			Body:     fmt.Sprintf("You're no longer assigned to booking %s.", detail.Code),
@@ -1118,6 +1171,7 @@ func (s *service) AssignTechnician(ctx context.Context, ownerID, bookingID uuid.
 	for _, userID := range addedTechnicianUserIDs {
 		s.notify(userID, notification.Event{
 			ID:       bookingID.String(),
+			Role:     "technician",
 			Type:     "task_assigned",
 			Title:    "New Task Assigned",
 			Body:     fmt.Sprintf("You've been assigned to booking %s.", detail.Code),
@@ -1134,6 +1188,7 @@ func (s *service) AssignTechnician(ctx context.Context, ownerID, bookingID uuid.
 		}
 		s.notify(detail.CustomerID, notification.Event{
 			ID:       bookingID.String(),
+			Role:     "customer",
 			Type:     customerEventType,
 			Title:    customerTitle,
 			Body:     customerBody,
@@ -1167,6 +1222,7 @@ func (s *service) CreateOwnerRescheduleRequest(ctx context.Context, ownerID, boo
 	}
 	s.notify(detail.CustomerID, notification.Event{
 		ID:    info.ID.String(),
+		Role:  "customer",
 		Type:  "reschedule_requested",
 		Title: "Reschedule Request",
 		Body:  fmt.Sprintf("The shop has requested to reschedule your booking %s.", detail.Code),
@@ -1186,14 +1242,22 @@ func (s *service) RespondRescheduleRequest(ctx context.Context, responderID, req
 		return err
 	}
 
+	// Either side (customer or shop owner) can be the original requester;
+	// the requester's role is needed to scope their notification correctly.
+	detail, derr := s.repo.GetBookingDetailByID(ctx, bookingID)
+	requesterRole := "shop_owner"
+	if derr == nil && requesterID == detail.CustomerID {
+		requesterRole = "customer"
+	}
+
 	if approve {
 		approvedRequesterID, err := s.repo.ApproveRescheduleRequest(ctx, requestID, responderID, bookingID, proposedTime)
 		if err != nil {
 			return err
 		}
-		detail, derr := s.repo.GetBookingDetailByID(ctx, bookingID)
 		s.notify(approvedRequesterID, notification.Event{
 			ID:    requestID.String(),
+			Role:  requesterRole,
 			Type:  "reschedule_approved",
 			Title: "Reschedule Approved",
 			Body:  fmt.Sprintf("Your reschedule request has been approved. New time: %s", proposedTime.Format(time.RFC3339)),
@@ -1207,10 +1271,11 @@ func (s *service) RespondRescheduleRequest(ctx context.Context, responderID, req
 			}
 			for _, techUserID := range techUserIDs {
 				s.notify(techUserID, notification.Event{
-					ID:    bookingID.String(),
-					Type:  "booking_rescheduled",
-					Title: "Booking Rescheduled",
-					Body:  fmt.Sprintf("Booking %s has been rescheduled to %s.", code, proposedTime.Format(time.RFC3339)),
+					ID:       bookingID.String(),
+					Role:     "technician",
+					Type:     "booking_rescheduled",
+					Title:    "Booking Rescheduled",
+					Body:     fmt.Sprintf("Booking %s has been rescheduled to %s.", code, proposedTime.Format(time.RFC3339)),
 					Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
 				})
 			}
@@ -1233,13 +1298,14 @@ func (s *service) RespondRescheduleRequest(ctx context.Context, responderID, req
 		}
 		s.notify(requesterID, notification.Event{
 			ID:    requestID.String(),
+			Role:  requesterRole,
 			Type:  "reschedule_rejected",
 			Title: "Reschedule Not Accepted",
 			Body:  "Your reschedule request was not accepted.",
 			Metadata: []byte(fmt.Sprintf(`{"reschedule_id":%q,"booking_id":%q}`,
 				requestID, bookingID)),
 		})
-		if detail, derr := s.repo.GetBookingDetailByID(ctx, bookingID); derr == nil {
+		if derr == nil {
 			go s.sendRescheduleDeclinedEmail(detail, requesterID, rejectionReason, s.recipientBookingURL(detail, requesterID))
 		} else {
 			s.logger.Error("failed to fetch booking detail for reschedule-declined email", zap.Error(derr))

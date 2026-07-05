@@ -27,7 +27,7 @@ type Repository interface {
 	DeleteReply(ctx context.Context, bookingID, ownerID uuid.UUID) error
 
 	GetShopOwnerUserID(ctx context.Context, shopID uuid.UUID) (uuid.UUID, error)
-	CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error
+	CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error
 }
 
 type repository struct {
@@ -536,9 +536,10 @@ func (r *repository) GetShopOwnerUserID(ctx context.Context, shopID uuid.UUID) (
 
 // CreateNotification persists a notification row for the notifications page
 // / unread count. Paired with Hub.Publish (live SSE push) in service.notify.
-func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error {
+func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error {
 	_, err := sqlc.New(r.pool).CreateNotification(ctx, sqlc.CreateNotificationParams{
 		UserID:   userID,
+		Role:     role,
 		Type:     notifType,
 		Title:    title,
 		Body:     body,

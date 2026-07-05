@@ -17,6 +17,7 @@ import (
 type Repository interface {
 	GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date time.Time, durationMins int, excludeBookingID uuid.UUID, minLeadMinutes int, localNowMinutes int, slotIntervalMins int) ([]time.Time, error)
 	GetServicesForShop(ctx context.Context, shopID uuid.UUID, serviceIDs []uuid.UUID) ([]shopService, error)
+	CheckCreateBookingAllowed(ctx context.Context, input CreateBookingInput) error
 	CreateBooking(ctx context.Context, input CreateBookingInput, services []shopService) (*BookingDetail, uuid.UUID, error)
 	GetBookingAsCustomer(ctx context.Context, bookingID, customerID uuid.UUID) (*BookingDetail, error)
 	GetBookingAsOwner(ctx context.Context, bookingID, shopID uuid.UUID) (*BookingDetail, error)
@@ -33,7 +34,7 @@ type Repository interface {
 	ShopHasActiveTechnician(ctx context.Context, shopID uuid.UUID) (bool, error)
 	GetOwnerEmailByShopID(ctx context.Context, shopID uuid.UUID) (email, fullName string, err error)
 	GetUserEmail(ctx context.Context, userID uuid.UUID) (email, fullName string, err error)
-	CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error
+	CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error
 	ConfirmBooking(ctx context.Context, bookingID, shopID uuid.UUID) (customerID uuid.UUID, err error)
 	RejectBooking(ctx context.Context, bookingID, shopID uuid.UUID, reason string) (customerID uuid.UUID, err error)
 	CancelBookingAsCustomer(ctx context.Context, bookingID, customerID uuid.UUID, reason string) (ownerUserID uuid.UUID, err error)
@@ -147,9 +148,10 @@ func (r *repository) GetUserEmail(ctx context.Context, userID uuid.UUID) (string
 // history. Paired with Hub.Publish (live SSE push) in service.notify — this
 // is the durable half, that one is the live half; a booking action is
 // considered notified once both have run.
-func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error {
+func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error {
 	_, err := sqlc.New(r.pool).CreateNotification(ctx, sqlc.CreateNotificationParams{
 		UserID:   userID,
+		Role:     role,
 		Type:     notifType,
 		Title:    title,
 		Body:     body,
@@ -161,12 +163,12 @@ func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, n
 	return nil
 }
 
-// GetAvailableSlots returns 30-minute time slots where at least one technician
+// GetAvailableSlots returns interval-based time slots where at least one technician
 // is available for the given duration on the requested date (UTC).
 // excludeBookingID (pass uuid.Nil for none) excludes that booking's own
 // current technician assignment from the busy-window check, so rescheduling
 // a booking doesn't show its own existing slot as unavailable. minLeadMinutes
-// overrides the default 20-minute lead time (pass 0 for the default) — used
+// overrides the default 15-minute lead time (pass 0 for the default) — used
 // by reschedule flows, which require a stricter 1-4 hour minimum lead.
 func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date time.Time, durationMins int, excludeBookingID uuid.UUID, minLeadMinutes int, localNowMinutes int, slotIntervalMins int) ([]time.Time, error) {
 	q := sqlc.New(r.pool)
@@ -340,6 +342,35 @@ func (r *repository) GetServicesForShop(ctx context.Context, shopID uuid.UUID, s
 	return svcs, nil
 }
 
+func (r *repository) CheckCreateBookingAllowed(ctx context.Context, input CreateBookingInput) error {
+	q := sqlc.New(r.pool)
+
+	isDuplicate, err := q.CheckDuplicateBookingRequest(ctx, sqlc.CheckDuplicateBookingRequestParams{
+		CustomerID:    input.CustomerID,
+		ShopID:        input.ShopID,
+		ScheduledTime: input.ScheduledTime,
+	})
+	if err != nil {
+		return fmt.Errorf("check duplicate booking: %w", err)
+	}
+	if isDuplicate {
+		return ErrDuplicateBookingRequest
+	}
+
+	pendingCount, err := q.CountPendingCustomerBookingsAtShop(ctx, sqlc.CountPendingCustomerBookingsAtShopParams{
+		CustomerID: input.CustomerID,
+		ShopID:     input.ShopID,
+	})
+	if err != nil {
+		return fmt.Errorf("count pending bookings: %w", err)
+	}
+	if pendingCount >= maxPendingBookingsPerShop {
+		return ErrTooManyPendingBookings
+	}
+
+	return nil
+}
+
 // CreateBooking inserts a new booking with its service lines inside a
 // transaction. Returns the full detail and the shop owner's user ID
 // (needed for notification).
@@ -473,6 +504,7 @@ func (r *repository) CreateBooking(ctx context.Context, input CreateBookingInput
 
 	if _, err := qtx.CreateNotification(ctx, sqlc.CreateNotificationParams{
 		UserID:   ownerUserID,
+		Role:     "shop_owner",
 		Type:     "booking_created",
 		Title:    "New Booking Request",
 		Body:     fmt.Sprintf("A new booking (%s) has been requested.", code),

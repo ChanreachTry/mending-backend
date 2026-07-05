@@ -33,9 +33,20 @@ func RegisterRoutes(
 		h.getAvailableSlots,
 	)
 
+	// Two layers on booking creation: a tighter per-account limit is the
+	// primary guard (precise — doesn't punish other customers sharing a
+	// network), backed by a looser per-IP limit that catches an attacker
+	// spinning up multiple accounts from one source, which a per-account
+	// limit alone can't see since each new account gets its own bucket.
+	createBookingAccountLimiter := middleware.RateLimitByKey(10, func(c *gin.Context) string {
+		return mustClaims(c).UserID.String()
+	})
+	createBookingIPLimiter := middleware.RateLimit(30)
+
 	customer := api.Group("/bookings", requireAuth, middleware.RequireRole("customer"))
 	{
-		customer.POST("", h.createBooking)
+		customer.POST("", createBookingIPLimiter, createBookingAccountLimiter, h.createBooking)
+		customer.GET("/upload-progress/:uploadId", h.getUploadProgress)
 		customer.GET("", h.listMyBookings)
 		customer.GET("/:id", h.getMyBooking)
 		customer.GET("/:id/report", h.getMyBookingRepairReport)

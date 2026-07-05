@@ -97,6 +97,7 @@ func (s *service) AddNote(ctx context.Context, userID, bookingID uuid.UUID, note
 	}
 	s.notify(customerID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "customer",
 		Type:     "booking_note_added",
 		Title:    "New Message From Technician",
 		Body:     fmt.Sprintf("%s: %s", techName, note),
@@ -106,7 +107,7 @@ func (s *service) AddNote(ctx context.Context, userID, bookingID uuid.UUID, note
 }
 
 func (s *service) notify(userID uuid.UUID, event notification.Event) {
-	if err := s.repo.CreateNotification(context.Background(), userID, event.Type, event.Title, event.Body, event.Metadata); err != nil {
+	if err := s.repo.CreateNotification(context.Background(), userID, event.Role, event.Type, event.Title, event.Body, event.Metadata); err != nil {
 		s.logger.Error("failed to persist note notification",
 			zap.String("user_id", userID.String()),
 			zap.String("type", event.Type),

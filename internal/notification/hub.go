@@ -8,6 +8,7 @@ import (
 
 type Event struct {
 	ID       string `json:"id"`
+	Role     string `json:"role"`
 	Type     string `json:"type"`
 	Title    string `json:"title"`
 	Body     string `json:"body"`

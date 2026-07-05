@@ -34,7 +34,7 @@ func NewService(repo Repository, hub *notification.Hub, mailer *email.Mailer, sr
 }
 
 func (s *service) notify(userID uuid.UUID, event notification.Event) {
-	if err := s.repo.CreateNotification(context.Background(), userID, event.Type, event.Title, event.Body, event.Metadata); err != nil {
+	if err := s.repo.CreateNotification(context.Background(), userID, event.Role, event.Type, event.Title, event.Body, event.Metadata); err != nil {
 		s.logger.Error("failed to persist invoice notification",
 			zap.String("user_id", userID.String()),
 			zap.String("type", event.Type),
@@ -60,6 +60,7 @@ func (s *service) notifyInvoiceEdited(ctx context.Context, bookingID, actorUserI
 		for _, techUserID := range parties.TechnicianUserIDs {
 			s.notify(techUserID, notification.Event{
 				ID:       bookingID.String(),
+				Role:     "technician",
 				Type:     "invoice_updated",
 				Title:    "Invoice Updated",
 				Body:     fmt.Sprintf("The shop owner updated the invoice for booking %s.", parties.Code),
@@ -68,6 +69,7 @@ func (s *service) notifyInvoiceEdited(ctx context.Context, bookingID, actorUserI
 		}
 		s.notify(parties.CustomerID, notification.Event{
 			ID:       bookingID.String(),
+			Role:     "customer",
 			Type:     "invoice_updated",
 			Title:    "Invoice Updated",
 			Body:     fmt.Sprintf("The invoice for your booking %s has been updated.", parties.Code),
@@ -77,6 +79,7 @@ func (s *service) notifyInvoiceEdited(ctx context.Context, bookingID, actorUserI
 	}
 	s.notify(parties.OwnerUserID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "shop_owner",
 		Type:     "invoice_updated",
 		Title:    "Invoice Updated",
 		Body:     fmt.Sprintf("The technician updated the invoice for booking %s.", parties.Code),
@@ -84,6 +87,7 @@ func (s *service) notifyInvoiceEdited(ctx context.Context, bookingID, actorUserI
 	})
 	s.notify(parties.CustomerID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "customer",
 		Type:     "invoice_updated",
 		Title:    "Invoice Updated",
 		Body:     fmt.Sprintf("The invoice for your booking %s has been updated.", parties.Code),
@@ -151,6 +155,7 @@ func (s *service) FinalizeInvoice(ctx context.Context, userID, bookingID uuid.UU
 	metadata := []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID))
 	s.notify(parties.CustomerID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "customer",
 		Type:     "invoice_finalized",
 		Title:    "Invoice Finalized",
 		Body:     fmt.Sprintf("The invoice for booking %s has been finalized.", parties.Code),
@@ -159,6 +164,7 @@ func (s *service) FinalizeInvoice(ctx context.Context, userID, bookingID uuid.UU
 	for _, techUserID := range parties.TechnicianUserIDs {
 		s.notify(techUserID, notification.Event{
 			ID:       bookingID.String(),
+			Role:     "technician",
 			Type:     "invoice_finalized",
 			Title:    "Invoice Finalized",
 			Body:     fmt.Sprintf("The invoice for booking %s has been finalized. You can now begin repair work.", parties.Code),

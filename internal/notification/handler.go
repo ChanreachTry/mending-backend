@@ -29,7 +29,8 @@ func NewHandler(hub *Hub, queries *sqlc.Queries, logger *zap.Logger, shutdownCtx
 
 // stream opens a Server-Sent Events connection and pushes notifications in real time.
 func (h *Handler) stream(c *gin.Context) {
-	userID := mustUserID(c)
+	claims := mustClaims(c)
+	userID := claims.UserID
 
 	rc := http.NewResponseController(c.Writer)
 	if err := rc.SetWriteDeadline(time.Time{}); err != nil {
@@ -58,7 +59,12 @@ func (h *Handler) stream(c *gin.Context) {
 			if !ok {
 				return false
 			}
-			c.SSEvent(event.Type, event)
+			// A single account can hold multiple roles (customer, shop owner,
+			// technician); the hub fans events out by user id alone, so drop
+			// anything not meant for the role this connection is acting as.
+			if event.Role == claims.Role {
+				c.SSEvent(event.Type, event)
+			}
 			return true
 		case <-ticker.C:
 			// heartbeat keeps the connection alive through proxies
@@ -73,7 +79,7 @@ func (h *Handler) stream(c *gin.Context) {
 }
 
 func (h *Handler) list(c *gin.Context) {
-	userID := mustUserID(c)
+	claims := mustClaims(c)
 
 	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
@@ -85,7 +91,8 @@ func (h *Handler) list(c *gin.Context) {
 	}
 
 	notifs, err := h.queries.ListNotifications(c.Request.Context(), sqlc.ListNotificationsParams{
-		UserID: userID,
+		UserID: claims.UserID,
+		Role:   claims.Role,
 		Off:    int32(offset),
 		Lim:    int32(limit),
 	})
@@ -95,7 +102,10 @@ func (h *Handler) list(c *gin.Context) {
 		return
 	}
 
-	unread, err := h.queries.GetUnreadNotificationCount(c.Request.Context(), userID)
+	unread, err := h.queries.GetUnreadNotificationCount(c.Request.Context(), sqlc.GetUnreadNotificationCountParams{
+		UserID: claims.UserID,
+		Role:   claims.Role,
+	})
 	if err != nil {
 		h.logger.Error("get unread count failed", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get unread count"})
@@ -109,7 +119,7 @@ func (h *Handler) list(c *gin.Context) {
 }
 
 func (h *Handler) markRead(c *gin.Context) {
-	userID := mustUserID(c)
+	claims := mustClaims(c)
 
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -119,7 +129,8 @@ func (h *Handler) markRead(c *gin.Context) {
 
 	if err := h.queries.MarkNotificationRead(c.Request.Context(), sqlc.MarkNotificationReadParams{
 		ID:     id,
-		UserID: userID,
+		UserID: claims.UserID,
+		Role:   claims.Role,
 	}); err != nil {
 		h.logger.Error("mark notification read failed", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to mark notification read"})
@@ -130,9 +141,12 @@ func (h *Handler) markRead(c *gin.Context) {
 }
 
 func (h *Handler) markAllRead(c *gin.Context) {
-	userID := mustUserID(c)
+	claims := mustClaims(c)
 
-	if err := h.queries.MarkAllNotificationsRead(c.Request.Context(), userID); err != nil {
+	if err := h.queries.MarkAllNotificationsRead(c.Request.Context(), sqlc.MarkAllNotificationsReadParams{
+		UserID: claims.UserID,
+		Role:   claims.Role,
+	}); err != nil {
 		h.logger.Error("mark all notifications read failed", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to mark all notifications read"})
 		return
@@ -144,8 +158,4 @@ func (h *Handler) markAllRead(c *gin.Context) {
 func mustClaims(c *gin.Context) *auth.Claims {
 	v, _ := c.Get("claims")
 	return v.(*auth.Claims)
-}
-
-func mustUserID(c *gin.Context) uuid.UUID {
-	return mustClaims(c).UserID
 }

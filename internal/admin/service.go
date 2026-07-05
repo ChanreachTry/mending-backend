@@ -48,6 +48,7 @@ func (s *service) ApproveRegistration(ctx context.Context, input ReviewInput) er
 
 	s.hub.Publish(data.OwnerID, notification.Event{
 		ID:    data.RegistrationID.String(),
+		Role:  "shop_owner",
 		Type:  "shop_registration_approved",
 		Title: "Shop Registration Approved",
 		Body:  fmt.Sprintf("Your shop '%s' has been approved!", data.ShopName),
@@ -69,6 +70,7 @@ func (s *service) RejectRegistration(ctx context.Context, input ReviewInput) err
 
 	s.hub.Publish(data.OwnerID, notification.Event{
 		ID:    data.RegistrationID.String(),
+		Role:  "shop_owner",
 		Type:  "shop_registration_rejected",
 		Title: "Shop Registration Not Approved",
 		Body:  fmt.Sprintf("Your shop '%s' registration was not approved. Reason: %s", data.ShopName, input.Reason),

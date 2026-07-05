@@ -20,8 +20,9 @@ type Querier interface {
 	ApproveShopRegistration(ctx context.Context, arg ApproveShopRegistrationParams) (ApproveShopRegistrationRow, error)
 	AssignRoleToUser(ctx context.Context, arg AssignRoleToUserParams) error
 	CancelBookingWithReason(ctx context.Context, arg CancelBookingWithReasonParams) error
-	// True if this customer already submitted an equivalent (not yet
-	// rejected/cancelled) booking for this shop+time in the last 30 seconds.
+	// True if this customer already submitted an equivalent active booking for
+	// this shop+time. This prevents late client retries from creating duplicates
+	// after a slow image upload succeeds but the browser misses the response.
 	CheckDuplicateBookingRequest(ctx context.Context, arg CheckDuplicateBookingRequestParams) (bool, error)
 	CheckEmailExistsExcluding(ctx context.Context, arg CheckEmailExistsExcludingParams) (bool, error)
 	// ---- reschedule requests ----
@@ -124,7 +125,7 @@ type Querier interface {
 	// booking_assignments (e.g. the previous assignee on a reassignment), who
 	// may since have been deactivated but should still be notified.
 	GetTechnicianUserID(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
-	GetUnreadNotificationCount(ctx context.Context, userID uuid.UUID) (int64, error)
+	GetUnreadNotificationCount(ctx context.Context, arg GetUnreadNotificationCountParams) (int64, error)
 	GetUserByEmail(ctx context.Context, email pgtype.Text) (User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
 	GetUserFullName(ctx context.Context, id uuid.UUID) (string, error)
@@ -174,7 +175,7 @@ type Querier interface {
 	ListTechnicianSchedule(ctx context.Context, technicianID uuid.UUID) ([]ListTechnicianScheduleRow, error)
 	// ---- technician tasks ----
 	ListTechnicianTasks(ctx context.Context, technicianUserID uuid.UUID) ([]ListTechnicianTasksRow, error)
-	MarkAllNotificationsRead(ctx context.Context, userID uuid.UUID) error
+	MarkAllNotificationsRead(ctx context.Context, arg MarkAllNotificationsReadParams) error
 	MarkEmailVerified(ctx context.Context, id uuid.UUID) error
 	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error
 	PatchShopProfile(ctx context.Context, arg PatchShopProfileParams) (uuid.UUID, error)

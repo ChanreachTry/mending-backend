@@ -19,7 +19,7 @@ var (
 	ErrRescheduleAlreadyResponded = errors.New("this reschedule request has already been responded to")
 	ErrCannotBookOwnShop          = errors.New("you cannot book your own shop")
 	ErrShopHasNoTechnicians       = errors.New("this shop has no active technicians available")
-	ErrDuplicateBookingRequest    = errors.New("a matching booking request was already submitted, please wait")
+	ErrDuplicateBookingRequest    = errors.New("a matching booking request was already submitted, please try again later with a different time slot")
 	ErrTooManyPendingBookings     = errors.New("you already have too many pending bookings at this shop")
 	ErrNoTechniciansSelected      = errors.New("select at least one technician")
 	ErrTechnicianNotActive        = errors.New("your technician account is not active")

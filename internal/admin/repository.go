@@ -185,6 +185,7 @@ func (r *repository) ApproveRegistration(ctx context.Context, input ReviewInput)
 	metadata := []byte(fmt.Sprintf(`{"registration_id":%q,"shop_name":%q}`, input.RegistrationID, data.ShopName))
 	if _, err := q.CreateNotification(ctx, sqlc.CreateNotificationParams{
 		UserID:   data.OwnerID,
+		Role:     "shop_owner",
 		Type:     "shop_registration_approved",
 		Title:    "Shop Registration Approved",
 		Body:     fmt.Sprintf("Your shop '%s' has been approved! You can now start accepting bookings.", data.ShopName),
@@ -234,6 +235,7 @@ func (r *repository) RejectRegistration(ctx context.Context, input ReviewInput) 
 	metadata := []byte(fmt.Sprintf(`{"registration_id":%q,"shop_name":%q}`, input.RegistrationID, data.ShopName))
 	if _, err := q.CreateNotification(ctx, sqlc.CreateNotificationParams{
 		UserID:   data.OwnerID,
+		Role:     "shop_owner",
 		Type:     "shop_registration_rejected",
 		Title:    "Shop Registration Not Approved",
 		Body:     fmt.Sprintf("Your shop '%s' registration was not approved. Reason: %s", data.ShopName, input.Reason),

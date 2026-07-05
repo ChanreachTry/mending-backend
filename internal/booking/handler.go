@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/ChanreachTry/mending-backend/internal/auth"
 	"github.com/ChanreachTry/mending-backend/internal/storage"
@@ -19,13 +23,28 @@ import (
 )
 
 type Handler struct {
-	svc    Service
-	store  storage.Storage
-	logger *zap.Logger
+	svc      Service
+	store    storage.Storage
+	logger   *zap.Logger
+	progress *progressHub
+}
+
+type bookingImageUploadError struct {
+	status  int
+	message string
+	cause   error
+}
+
+func (e *bookingImageUploadError) Error() string {
+	return e.message
+}
+
+func (e *bookingImageUploadError) Unwrap() error {
+	return e.cause
 }
 
 func NewHandler(svc Service, store storage.Storage, logger *zap.Logger) *Handler {
-	return &Handler{svc: svc, store: store, logger: logger}
+	return &Handler{svc: svc, store: store, logger: logger, progress: newProgressHub()}
 }
 
 // ---- Customer handlers ----
@@ -72,7 +91,7 @@ func (h *Handler) getAvailableSlots(c *gin.Context) {
 	}
 
 	// minLeadMinutes lets a caller request a stricter lead time than the
-	// 20-minute default used for fresh bookings — e.g. reschedule flows,
+	// 15-minute default used for fresh bookings — e.g. reschedule flows,
 	// which require 1-4 hours of notice depending on the action — so the
 	// slot list shown never offers a time the submit step would reject.
 	minLeadMinutes := 0
@@ -84,7 +103,7 @@ func (h *Handler) getAvailableSlots(c *gin.Context) {
 		}
 	}
 
-	slotIntervalMins := 15
+	slotIntervalMins := 5
 	if raw := c.Query("slot_interval"); raw != "" {
 		slotIntervalMins, err = strconv.Atoi(raw)
 		if err != nil || slotIntervalMins < 1 {
@@ -124,6 +143,58 @@ func (h *Handler) getAvailableSlots(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"date": dateStr, "slots": result})
 }
 
+// getUploadProgress handles GET /bookings/upload-progress/:uploadId, an SSE
+// stream of the image-upload percent for a not-yet-finished createBooking
+// call the same customer initiated with that upload ID. It's a companion to
+// createBooking, not a persisted/general-purpose stream like the
+// notification hub — it only reports the object-storage upload leg, which
+// isn't otherwise observable once the multipart request body has finished
+// reaching the server.
+func (h *Handler) getUploadProgress(c *gin.Context) {
+	uploadID := c.Param("uploadId")
+	if uploadID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid upload id"})
+		return
+	}
+
+	rc := http.NewResponseController(c.Writer)
+	if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+		h.logger.Warn("failed to clear write deadline for upload progress SSE", zap.Error(err))
+	}
+
+	ch, lastPercent, unsubscribe := h.progress.Subscribe(uploadID)
+	defer unsubscribe()
+
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("X-Accel-Buffering", "no") // disable nginx buffering
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	first := true
+	c.Stream(func(w io.Writer) bool {
+		if first {
+			first = false
+			c.SSEvent("progress", gin.H{"percent": lastPercent})
+			return true
+		}
+		select {
+		case percent, ok := <-ch:
+			if !ok {
+				return false
+			}
+			c.SSEvent("progress", gin.H{"percent": percent})
+			return percent < 100
+		case <-ticker.C:
+			c.SSEvent("heartbeat", gin.H{})
+			return true
+		case <-c.Request.Context().Done():
+			return false
+		}
+	})
+}
+
 // createBooking handles POST /bookings (multipart/form-data: a "booking" JSON
 // field for structured fields, plus zero or more "images" files for issue photos).
 func (h *Handler) createBooking(c *gin.Context) {
@@ -132,6 +203,14 @@ func (h *Handler) createBooking(c *gin.Context) {
 	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+
+	// uploadID is optional and client-generated — when present, it lets the
+	// browser watch this call's image-upload progress via a separate SSE
+	// connection to getUploadProgress. Finish() clears the retained percent
+	// once this request is done, however it ends.
+	if uploadID := c.PostForm("upload_id"); uploadID != "" {
+		defer h.progress.Finish(uploadID)
 	}
 
 	var body struct {
@@ -166,12 +245,6 @@ func (h *Handler) createBooking(c *gin.Context) {
 		return
 	}
 
-	imageURLs, status, errMsg := h.uploadBookingImages(c, validation.TotalServiceQuantity(body.Services))
-	if errMsg != "" {
-		c.JSON(status, gin.H{"error": errMsg})
-		return
-	}
-
 	input := CreateBookingInput{
 		CustomerID:    claims.UserID,
 		ShopID:        shopID,
@@ -183,29 +256,25 @@ func (h *Handler) createBooking(c *gin.Context) {
 		Longitude:     body.Longitude,
 		PhoneNumber:   body.PhoneNumber,
 		CustomerNote:  body.CustomerNote,
-		ImageURLs:     imageURLs,
 	}
+
+	input, err = h.svc.PrecheckCreateBooking(c.Request.Context(), input)
+	if err != nil {
+		h.handleCreateBookingErr(c, err)
+		return
+	}
+
+	imageURLs, status, errMsg := h.uploadBookingImages(c, c.PostForm("upload_id"), validation.TotalServiceQuantity(input.Services))
+	if errMsg != "" {
+		c.JSON(status, gin.H{"error": errMsg})
+		return
+	}
+	input.ImageURLs = imageURLs
 
 	detail, err := h.svc.CreateBooking(c.Request.Context(), input)
 	if err != nil {
 		h.deleteUploadedImages(c.Request.Context(), imageURLs...)
-		var ve *validation.ValidationError
-		switch {
-		case errors.Is(err, ErrServiceNotFound):
-			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
-		case errors.Is(err, ErrSlotUnavailable), errors.Is(err, ErrShopHasNoTechnicians),
-			errors.Is(err, ErrDuplicateBookingRequest), errors.Is(err, ErrTooManyPendingBookings):
-			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-		case errors.Is(err, ErrShopNotFound):
-			c.JSON(http.StatusNotFound, gin.H{"error": "shop not found"})
-		case errors.Is(err, ErrShopNotApproved), errors.Is(err, ErrCannotBookOwnShop):
-			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-		case errors.As(err, &ve):
-			c.JSON(http.StatusBadRequest, gin.H{"error": ve.Message})
-		default:
-			h.logger.Error("create booking failed", zap.Error(err))
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create booking"})
-		}
+		h.handleCreateBookingErr(c, err)
 		return
 	}
 
@@ -816,6 +885,33 @@ func (h *Handler) handleOwnerBookingErr(c *gin.Context, err error) {
 	}
 }
 
+func (h *Handler) handleCreateBookingErr(c *gin.Context, err error) {
+	var ve *validation.ValidationError
+	switch {
+	case errors.Is(err, ErrServiceNotFound):
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrDuplicateBookingRequest):
+		// Unlike the other conflicts below, this one means an earlier attempt
+		// (e.g. a client retry after a dropped response) may have actually
+		// gone through — the frontend needs a stable code, not just the
+		// shared 409 status, to tell this apart from the definitive
+		// rejections and know retrying blindly could double-book.
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "duplicate_booking_request"})
+	case errors.Is(err, ErrSlotUnavailable), errors.Is(err, ErrShopHasNoTechnicians),
+		errors.Is(err, ErrTooManyPendingBookings):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrShopNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "shop not found"})
+	case errors.Is(err, ErrShopNotApproved), errors.Is(err, ErrCannotBookOwnShop):
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+	case errors.As(err, &ve):
+		c.JSON(http.StatusBadRequest, gin.H{"error": ve.Message})
+	default:
+		h.logger.Error("create booking failed", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create booking"})
+	}
+}
+
 func (h *Handler) handleRescheduleErr(c *gin.Context, err error) {
 	var ve *validation.ValidationError
 	switch {
@@ -843,11 +939,27 @@ func (h *Handler) handleRescheduleErr(c *gin.Context, err error) {
 
 // ---- utilities ----
 
+// newUploadProgressReporter returns a callback to invoke once per completed
+// image upload; it publishes the running percent to h.progress for uploadID.
+// It's a no-op if uploadID wasn't provided (progress reporting is opt-in) or
+// there's nothing to report progress on.
+func (h *Handler) newUploadProgressReporter(uploadID string, total int) func() {
+	if uploadID == "" || total == 0 {
+		return func() {}
+	}
+
+	var completed atomic.Int32
+	return func() {
+		done := completed.Add(1)
+		h.progress.Publish(uploadID, int(done)*100/total)
+	}
+}
+
 // uploadBookingImages validates and uploads every file in the "images"
 // multipart field, returning their storage URLs. On any validation or
 // upload failure it cleans up whatever was already uploaded in this call
 // before returning, so a rejected request never leaves orphaned files.
-func (h *Handler) uploadBookingImages(c *gin.Context, totalServiceQuantity int) (urls []string, status int, errMsg string) {
+func (h *Handler) uploadBookingImages(c *gin.Context, uploadID string, totalServiceQuantity int) (urls []string, status int, errMsg string) {
 	form := c.Request.MultipartForm
 	if form == nil {
 		return nil, 0, ""
@@ -860,36 +972,109 @@ func (h *Handler) uploadBookingImages(c *gin.Context, totalServiceQuantity int) 
 		return nil, http.StatusBadRequest, err.Error()
 	}
 
-	uploaded := make([]string, 0, len(files))
-	for _, header := range files {
-		file, err := header.Open()
-		if err != nil {
-			h.deleteUploadedImages(c.Request.Context(), uploaded...)
-			return nil, http.StatusBadRequest, "failed to read image"
-		}
+	onProgress := h.newUploadProgressReporter(uploadID, len(files))
 
-		mimeType, err := validation.ValidateImage(file, header.Size)
-		if err != nil {
-			file.Close() //nolint:errcheck
-			h.deleteUploadedImages(c.Request.Context(), uploaded...)
-			return nil, http.StatusBadRequest, err.Error()
-		}
-		if _, err := file.Seek(0, 0); err != nil {
-			file.Close() //nolint:errcheck
-			h.deleteUploadedImages(c.Request.Context(), uploaded...)
-			return nil, http.StatusInternalServerError, "failed to process image"
-		}
-
-		url, err := h.store.Upload(c.Request.Context(), "bookings", header.Filename, file, header.Size, mimeType)
-		file.Close() //nolint:errcheck
-		if err != nil {
-			h.logger.Error("booking image upload failed", zap.Error(err))
-			h.deleteUploadedImages(c.Request.Context(), uploaded...)
-			return nil, http.StatusInternalServerError, "failed to upload image"
-		}
-		uploaded = append(uploaded, url)
+	urls, err := h.uploadBookingImagesConcurrent(c.Request.Context(), files, onProgress)
+	if err == nil {
+		return urls, 0, ""
 	}
-	return uploaded, 0, ""
+
+	var uploadErr *bookingImageUploadError
+	if errors.As(err, &uploadErr) {
+		if uploadErr.status == http.StatusInternalServerError {
+			h.logger.Warn("parallel booking image upload failed; retrying sequentially", zap.Error(err))
+			urls, retryErr := h.uploadBookingImagesSequential(c.Request.Context(), files, onProgress)
+			if retryErr == nil {
+				return urls, 0, ""
+			}
+			err = retryErr
+			errors.As(err, &uploadErr)
+		}
+		if uploadErr != nil {
+			return nil, uploadErr.status, uploadErr.message
+		}
+	}
+
+	return nil, http.StatusInternalServerError, "failed to upload image"
+}
+
+func (h *Handler) uploadBookingImagesConcurrent(ctx context.Context, files []*multipart.FileHeader, onProgress func()) ([]string, error) {
+	urls := make([]string, len(files))
+	g, uploadCtx := errgroup.WithContext(ctx)
+	g.SetLimit(3)
+
+	for i, header := range files {
+		i, header := i, header
+		g.Go(func() error {
+			url, err := h.uploadSingleBookingImage(uploadCtx, header)
+			if err != nil {
+				return err
+			}
+			urls[i] = url
+			onProgress()
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		h.deleteUploadedImages(ctx, urls...)
+		return nil, err
+	}
+
+	return urls, nil
+}
+
+func (h *Handler) uploadBookingImagesSequential(ctx context.Context, files []*multipart.FileHeader, onProgress func()) ([]string, error) {
+	urls := make([]string, 0, len(files))
+	for _, header := range files {
+		url, err := h.uploadSingleBookingImage(ctx, header)
+		if err != nil {
+			h.deleteUploadedImages(ctx, urls...)
+			return nil, err
+		}
+		urls = append(urls, url)
+		onProgress()
+	}
+	return urls, nil
+}
+
+func (h *Handler) uploadSingleBookingImage(ctx context.Context, header *multipart.FileHeader) (string, error) {
+	file, err := header.Open()
+	if err != nil {
+		return "", &bookingImageUploadError{
+			status:  http.StatusBadRequest,
+			message: "failed to read image",
+			cause:   err,
+		}
+	}
+	defer file.Close() //nolint:errcheck
+
+	mimeType, err := validation.ValidateImage(file, header.Size)
+	if err != nil {
+		return "", &bookingImageUploadError{
+			status:  http.StatusBadRequest,
+			message: err.Error(),
+			cause:   err,
+		}
+	}
+	if _, err := file.Seek(0, 0); err != nil {
+		return "", &bookingImageUploadError{
+			status:  http.StatusInternalServerError,
+			message: "failed to process image",
+			cause:   err,
+		}
+	}
+
+	url, err := h.store.Upload(ctx, "bookings", header.Filename, file, header.Size, mimeType)
+	if err != nil {
+		h.logger.Error("booking image upload failed", zap.Error(err))
+		return "", &bookingImageUploadError{
+			status:  http.StatusInternalServerError,
+			message: "failed to upload image",
+			cause:   err,
+		}
+	}
+	return url, nil
 }
 
 func (h *Handler) deleteUploadedImages(ctx context.Context, urls ...string) {

@@ -39,7 +39,7 @@ type ServerConfig struct {
 	Env             string        `env:"APP_ENV" envDefault:"development"`
 	Port            string        `env:"SERVER_PORT" envDefault:"8080"`
 	ReadTimeout     time.Duration `env:"SERVER_READ_TIMEOUT" envDefault:"5s"`
-	WriteTimeout    time.Duration `env:"SERVER_WRITE_TIMEOUT" envDefault:"10s"`
+	WriteTimeout    time.Duration `env:"SERVER_WRITE_TIMEOUT" envDefault:"60s"`
 	IdleTimeout     time.Duration `env:"SERVER_IDLE_TIMEOUT" envDefault:"120s"`
 	ShutdownTimeout time.Duration `env:"SERVER_SHUTDOWN_TIMEOUT" envDefault:"15s"`
 	AllowedOrigins  []string      `env:"ALLOWED_ORIGINS" envSeparator:","`

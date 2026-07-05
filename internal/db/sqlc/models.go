@@ -641,6 +641,7 @@ type InvoiceItem struct {
 type Notification struct {
 	ID        uuid.UUID          `json:"id"`
 	UserID    uuid.UUID          `json:"user_id"`
+	Role      string             `json:"role"`
 	Type      string             `json:"type"`
 	Title     string             `json:"title"`
 	Body      string             `json:"body"`
@@ -685,9 +686,9 @@ type Review struct {
 	ReviewerID  pgtype.UUID `json:"reviewer_id"`
 	Rating      int16       `json:"rating"`
 	Comment     pgtype.Text `json:"comment"`
+	IsAnonymous bool        `json:"is_anonymous"`
 	CreatedAt   time.Time   `json:"created_at"`
 	UpdatedAt   time.Time   `json:"updated_at"`
-	IsAnonymous bool        `json:"is_anonymous"`
 }
 
 type ReviewImage struct {

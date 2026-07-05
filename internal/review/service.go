@@ -36,7 +36,7 @@ func NewService(repo Repository, store storage.Storage, hub *notification.Hub, l
 }
 
 func (s *service) notify(userID uuid.UUID, event notification.Event) {
-	if err := s.repo.CreateNotification(context.Background(), userID, event.Type, event.Title, event.Body, event.Metadata); err != nil {
+	if err := s.repo.CreateNotification(context.Background(), userID, event.Role, event.Type, event.Title, event.Body, event.Metadata); err != nil {
 		s.logger.Error("failed to persist review notification",
 			zap.String("user_id", userID.String()),
 			zap.String("type", event.Type),
@@ -57,6 +57,7 @@ func (s *service) notifyOwner(ctx context.Context, shopID, bookingID uuid.UUID, 
 	}
 	s.notify(ownerUserID, notification.Event{
 		ID:       bookingID.String(),
+		Role:     "shop_owner",
 		Type:     eventType,
 		Title:    title,
 		Body:     body,

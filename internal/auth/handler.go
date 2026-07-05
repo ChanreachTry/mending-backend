@@ -22,14 +22,15 @@ import (
 )
 
 const (
-	oauthStateCookie   = "oauth_state"
-	oauthRoleCookie    = "oauth_role"
-	oauthCookiePath    = "/api/v1/auth"
-	oauthCookieTTL     = 600
-	pendingCodeTTL     = 1 * time.Minute
-	accessTokenCookie  = "access_token"
-	refreshTokenCookie = "refresh_token"
-	tokenCookiePath    = "/"
+	oauthStateCookie          = "oauth_state"
+	oauthRoleCookie           = "oauth_role"
+	oauthCookiePath           = "/api/v1/auth"
+	oauthCookieTTL            = 600
+	pendingCodeTTL            = 1 * time.Minute
+	accessTokenCookie         = "access_token"
+	refreshTokenCookie        = "refresh_token"
+	tokenCookiePath           = "/"
+	statusClientClosedRequest = 499
 )
 
 type OwnerShopState struct {
@@ -284,6 +285,8 @@ func (h *Handler) refresh(c *gin.Context) {
 	result, err := h.svc.RefreshAccessToken(c.Request.Context(), refreshToken)
 	if err != nil {
 		switch {
+		case errors.Is(err, context.Canceled):
+			c.Status(statusClientClosedRequest)
 		case errors.Is(err, ErrSessionNotFound):
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "session not found"})
 		case errors.Is(err, ErrSessionExpired):
@@ -304,7 +307,7 @@ func (h *Handler) refresh(c *gin.Context) {
 			Path:     tokenCookiePath,
 			Secure:   h.isSecure(c),
 			HttpOnly: true,
-			Domain: h.cookieDomain(),
+			Domain:   h.cookieDomain(),
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
@@ -412,7 +415,7 @@ func (h *Handler) setTokenCookies(c *gin.Context, accessToken, refreshToken stri
 		Path:     tokenCookiePath,
 		Secure:   h.isSecure(c),
 		HttpOnly: true,
-		Domain: h.cookieDomain(),
+		Domain:   h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 	http.SetCookie(c.Writer, &http.Cookie{
@@ -422,7 +425,7 @@ func (h *Handler) setTokenCookies(c *gin.Context, accessToken, refreshToken stri
 		Path:     tokenCookiePath,
 		Secure:   h.isSecure(c),
 		HttpOnly: true,
-		Domain: h.cookieDomain(),
+		Domain:   h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -435,7 +438,7 @@ func (h *Handler) updateAccessCookie(c *gin.Context, accessToken string) {
 		Path:     tokenCookiePath,
 		Secure:   h.isSecure(c),
 		HttpOnly: true,
-		Domain: h.cookieDomain(),
+		Domain:   h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -449,7 +452,7 @@ func (h *Handler) clearTokenCookies(c *gin.Context) {
 			Path:     tokenCookiePath,
 			Secure:   h.isSecure(c),
 			HttpOnly: true,
-			Domain: h.cookieDomain(),
+			Domain:   h.cookieDomain(),
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
@@ -463,7 +466,7 @@ func (h *Handler) setOAuthCookies(c *gin.Context, name, value string) {
 		Path:     oauthCookiePath,
 		Secure:   h.isSecure(c),
 		HttpOnly: true,
-		Domain: h.cookieDomain(),
+		Domain:   h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -476,7 +479,7 @@ func (h *Handler) clearOAuthCookies(c *gin.Context, name string) {
 		Path:     oauthCookiePath,
 		Secure:   h.isSecure(c),
 		HttpOnly: true,
-		Domain: h.cookieDomain(),
+		Domain:   h.cookieDomain(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }

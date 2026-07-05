@@ -24,7 +24,7 @@ type Repository interface {
 	AddNote(ctx context.Context, bookingID, technicianID uuid.UUID, note string) (*StatusLog, error)
 	GetCustomerIDAndCode(ctx context.Context, bookingID uuid.UUID) (customerID uuid.UUID, code string, err error)
 	GetTechnicianName(ctx context.Context, technicianID uuid.UUID) (string, error)
-	CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error
+	CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error
 }
 
 type repository struct {
@@ -571,9 +571,10 @@ func (r *repository) GetCustomerIDAndCode(ctx context.Context, bookingID uuid.UU
 
 // CreateNotification persists a notification row for the notifications page
 // / unread count. Paired with notification.Hub.Publish for the live SSE push.
-func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, notifType, title, body string, metadata []byte) error {
+func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error {
 	_, err := sqlc.New(r.pool).CreateNotification(ctx, sqlc.CreateNotificationParams{
 		UserID:   userID,
+		Role:     role,
 		Type:     notifType,
 		Title:    title,
 		Body:     body,
