@@ -85,7 +85,8 @@ func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
 
 	queries := database.Queries()
 	go r.runSessionCleanup(queries)
-	requireAuth := middleware.RequireAuth(&cfg.Auth)
+	authRepoForMiddleware := auth.NewRepository(database.Pool())
+	requireAuth := middleware.RequireAuth(&cfg.Auth, authRepoForMiddleware)
 	requireCustomerRole := middleware.RequireRole("customer")
 	limiters := auth.RouteLimiters{
 		AdminLogin:      middleware.RateLimit(5),
@@ -112,7 +113,7 @@ func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
 	review.RegisterRoutes(api, database, store, hub, r.logger, requireAuth)
 	admin.RegisterRoutes(api.Group("/admin"), database, hub, mailer, &cfg.Server, r.logger, requireAuth)
 	notification.RegisterRoutes(api.Group("/notifications"), hub, queries, r.logger, requireAuth, r.shutdownCtx)
-	profile.RegisterRoutes(api.Group("/profile"), queries, cfg, authSvc, mailer, store, r.logger, requireAuth)
+	profile.RegisterRoutes(api.Group("/profile"), queries, cfg, authSvc, mailer, store, hub, r.logger, requireAuth)
 
 	uploadHandler := upload.NewHandler(store, r.logger)
 	api.POST("/upload", requireAuth, uploadHandler.UploadImage)

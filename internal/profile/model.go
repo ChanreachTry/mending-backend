@@ -34,6 +34,7 @@ type ChangeEmailInput struct {
 
 type ChangePasswordInput struct {
 	UserID          uuid.UUID
+	Role            string
 	CurrentPassword string
 	NewPassword     string
 }

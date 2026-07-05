@@ -36,5 +36,5 @@ LIMIT 1;
 
 -- name: UpdatePasswordHash :exec
 UPDATE auth_accounts
-SET password_hash = @password_hash
+SET password_hash = @password_hash, password_changed_at = NOW()
 WHERE user_id = @user_id AND provider = 'local';

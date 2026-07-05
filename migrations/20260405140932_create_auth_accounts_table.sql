@@ -5,6 +5,7 @@ CREATE TABLE auth_accounts (
   provider              auth_provider     NOT NULL,
   provider_user_id      VARCHAR(255)      NOT NULL,
   password_hash         TEXT,
+  password_changed_at   TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
   created_at            TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
   updated_at            TIMESTAMPTZ       NOT NULL DEFAULT NOW(),
 

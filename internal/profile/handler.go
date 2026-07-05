@@ -200,7 +200,7 @@ func (h *Handler) verifyEmail(c *gin.Context) {
 }
 
 func (h *Handler) changePassword(c *gin.Context) {
-	userID := mustUserID(c)
+	claims := mustClaims(c)
 
 	var body struct {
 		CurrentPassword string `json:"current_password" binding:"required"`
@@ -212,7 +212,8 @@ func (h *Handler) changePassword(c *gin.Context) {
 	}
 
 	err := h.svc.ChangePassword(c.Request.Context(), ChangePasswordInput{
-		UserID:          userID,
+		UserID:          claims.UserID,
+		Role:            claims.Role,
 		CurrentPassword: body.CurrentPassword,
 		NewPassword:     body.NewPassword,
 	})

@@ -2,9 +2,12 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -18,6 +21,12 @@ type Repository interface {
 	CompleteCustomerProfile(ctx context.Context, params CompleteCustomerProfileParams) (*User, error)
 	GetAuthAccountByProvider(ctx context.Context, params GetAuthAccountByProviderParams) (*AuthAccount, error)
 	GetLocalAccountByUsername(ctx context.Context, username string) (*AuthAccount, error)
+	// GetPasswordChangedAt reports when the user's local (username/password)
+	// credentials last changed, so previously issued access tokens can be
+	// rejected immediately on password change instead of waiting out their
+	// TTL. hasLocalPassword is false for OAuth-only accounts (customer/shop
+	// owner), which have no auth_accounts row to invalidate against.
+	GetPasswordChangedAt(ctx context.Context, userID uuid.UUID) (changedAt time.Time, hasLocalPassword bool, err error)
 
 	CreateSession(ctx context.Context, params CreateSessionParams) (*Session, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (*SessionWithUser, error)
@@ -149,6 +158,17 @@ func (r *repository) GetLocalAccountByUsername(ctx context.Context, username str
 		return nil, fmt.Errorf("get local account by username: %w", err)
 	}
 	return authAccountFromDB(row), nil
+}
+
+func (r *repository) GetPasswordChangedAt(ctx context.Context, userID uuid.UUID) (time.Time, bool, error) {
+	row, err := r.queries.GetLocalAccountByUserID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return time.Time{}, false, nil
+		}
+		return time.Time{}, false, fmt.Errorf("get password changed at: %w", err)
+	}
+	return row.PasswordChangedAt, true, nil
 }
 
 func (r *repository) GetAuthAccountByProvider(ctx context.Context, p GetAuthAccountByProviderParams) (*AuthAccount, error) {

@@ -86,7 +86,7 @@ func (q *Queries) GetAuthAccountByProvider(ctx context.Context, arg GetAuthAccou
 }
 
 const getLocalAccountByUserID = `-- name: GetLocalAccountByUserID :one
-SELECT id, user_id, provider, provider_user_id, password_hash, created_at, updated_at FROM auth_accounts
+SELECT id, user_id, provider, provider_user_id, password_hash, password_changed_at, created_at, updated_at FROM auth_accounts
 WHERE user_id = $1 AND provider = 'local'
 LIMIT 1
 `
@@ -100,6 +100,7 @@ func (q *Queries) GetLocalAccountByUserID(ctx context.Context, userID uuid.UUID)
 		&i.Provider,
 		&i.ProviderUserID,
 		&i.PasswordHash,
+		&i.PasswordChangedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -107,7 +108,7 @@ func (q *Queries) GetLocalAccountByUserID(ctx context.Context, userID uuid.UUID)
 }
 
 const getLocalAccountByUsername = `-- name: GetLocalAccountByUsername :one
-SELECT aa.id, aa.user_id, aa.provider, aa.provider_user_id, aa.password_hash, aa.created_at, aa.updated_at FROM auth_accounts aa
+SELECT aa.id, aa.user_id, aa.provider, aa.provider_user_id, aa.password_hash, aa.password_changed_at, aa.created_at, aa.updated_at FROM auth_accounts aa
 JOIN users u ON u.id = aa.user_id
 WHERE aa.provider = 'local' AND u.username = $1
 LIMIT 1
@@ -122,6 +123,7 @@ func (q *Queries) GetLocalAccountByUsername(ctx context.Context, username string
 		&i.Provider,
 		&i.ProviderUserID,
 		&i.PasswordHash,
+		&i.PasswordChangedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -130,7 +132,7 @@ func (q *Queries) GetLocalAccountByUsername(ctx context.Context, username string
 
 const updatePasswordHash = `-- name: UpdatePasswordHash :exec
 UPDATE auth_accounts
-SET password_hash = $1
+SET password_hash = $1, password_changed_at = NOW()
 WHERE user_id = $2 AND provider = 'local'
 `
 

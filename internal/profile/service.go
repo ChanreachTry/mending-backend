@@ -18,8 +18,15 @@ import (
 	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
 	"github.com/ChanreachTry/mending-backend/internal/email"
+	"github.com/ChanreachTry/mending-backend/internal/notification"
 	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
+
+// sessionRevokedEvent is a push-only signal, not a persisted notification —
+// it tells any other open tab/device for this account to log itself out
+// immediately, instead of waiting up to passwordChangeCacheTTL
+// (see middleware.RequireAuth) for the next request to be rejected server-side.
+const sessionRevokedEvent = "session_revoked"
 
 const emailVerifyTokenTTL = 24 * time.Hour
 
@@ -51,6 +58,7 @@ type service struct {
 	mailer  *email.Mailer
 	auth    *config.AuthConfig
 	srv     *config.ServerConfig
+	hub     *notification.Hub
 	logger  *zap.Logger
 }
 
@@ -60,9 +68,10 @@ func NewService(
 	mailer *email.Mailer,
 	authCfg *config.AuthConfig,
 	srv *config.ServerConfig,
+	hub *notification.Hub,
 	logger *zap.Logger,
 ) Service {
-	return &service{repo: repo, authSvc: authSvc, mailer: mailer, auth: authCfg, srv: srv, logger: logger}
+	return &service{repo: repo, authSvc: authSvc, mailer: mailer, auth: authCfg, srv: srv, hub: hub, logger: logger}
 }
 
 func (s *service) GetProfile(ctx context.Context, userID uuid.UUID) (*Profile, error) {
@@ -190,6 +199,8 @@ func (s *service) ChangePassword(ctx context.Context, input ChangePasswordInput)
 		s.logger.Warn("failed to revoke sessions after password change",
 			zap.String("user_id", input.UserID.String()), zap.Error(err))
 	}
+
+	go s.hub.Publish(input.UserID, notification.Event{Role: input.Role, Type: sessionRevokedEvent})
 
 	return nil
 }

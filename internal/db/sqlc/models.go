@@ -533,13 +533,14 @@ func (ns NullShopStatus) Value() (driver.Value, error) {
 }
 
 type AuthAccount struct {
-	ID             uuid.UUID    `json:"id"`
-	UserID         uuid.UUID    `json:"user_id"`
-	Provider       AuthProvider `json:"provider"`
-	ProviderUserID string       `json:"provider_user_id"`
-	PasswordHash   pgtype.Text  `json:"password_hash"`
-	CreatedAt      time.Time    `json:"created_at"`
-	UpdatedAt      time.Time    `json:"updated_at"`
+	ID                uuid.UUID    `json:"id"`
+	UserID            uuid.UUID    `json:"user_id"`
+	Provider          AuthProvider `json:"provider"`
+	ProviderUserID    string       `json:"provider_user_id"`
+	PasswordHash      pgtype.Text  `json:"password_hash"`
+	PasswordChangedAt time.Time    `json:"password_changed_at"`
+	CreatedAt         time.Time    `json:"created_at"`
+	UpdatedAt         time.Time    `json:"updated_at"`
 }
 
 type Booking struct {

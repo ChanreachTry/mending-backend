@@ -9,6 +9,7 @@ import (
 	"github.com/ChanreachTry/mending-backend/internal/db/sqlc"
 	"github.com/ChanreachTry/mending-backend/internal/email"
 	"github.com/ChanreachTry/mending-backend/internal/middleware"
+	"github.com/ChanreachTry/mending-backend/internal/notification"
 	"github.com/ChanreachTry/mending-backend/internal/storage"
 )
 
@@ -19,11 +20,12 @@ func RegisterRoutes(
 	authSvc auth.Service,
 	mailer *email.Mailer,
 	store storage.Storage,
+	hub *notification.Hub,
 	logger *zap.Logger,
 	requireAuth gin.HandlerFunc,
 ) {
 	repo := NewRepository(queries)
-	svc := NewService(repo, authSvc, mailer, &cfg.Auth, &cfg.Server, logger)
+	svc := NewService(repo, authSvc, mailer, &cfg.Auth, &cfg.Server, hub, logger)
 	h := NewHandler(svc, store, logger)
 
 	rg.GET("/verify-email", h.verifyEmail)
