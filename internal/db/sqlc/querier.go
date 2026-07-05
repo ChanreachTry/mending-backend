@@ -118,6 +118,9 @@ type Querier interface {
 	GetShopRegistrationDetail(ctx context.Context, id uuid.UUID) (GetShopRegistrationDetailRow, error)
 	GetShopServiceMode(ctx context.Context, id uuid.UUID) (string, error)
 	GetTechnicianByID(ctx context.Context, arg GetTechnicianByIDParams) (GetTechnicianByIDRow, error)
+	// Used to render the correct set of service-mode sections (on-site/in-store)
+	// on the technician's task list even when they have zero assigned tasks.
+	GetTechnicianShopServiceMode(ctx context.Context, userID uuid.UUID) (string, error)
 	GetTechnicianTaskDetail(ctx context.Context, arg GetTechnicianTaskDetailParams) (GetTechnicianTaskDetailRow, error)
 	GetTechnicianTaskStatus(ctx context.Context, arg GetTechnicianTaskStatusParams) (string, error)
 	// GetTechnicianUserID is unscoped by shop/active status — used to resolve a

@@ -2,6 +2,14 @@
 SELECT is_active FROM technicians
 WHERE user_id = @user_id;
 
+-- Used to render the correct set of service-mode sections (on-site/in-store)
+-- on the technician's task list even when they have zero assigned tasks.
+-- name: GetTechnicianShopServiceMode :one
+SELECT s.service_mode::text AS service_mode
+FROM technicians t
+JOIN shops s ON s.id = t.shop_id
+WHERE t.user_id = @user_id;
+
 -- name: CreateTechnicianRecord :one
 INSERT INTO technicians (shop_id, user_id)
 VALUES (@shop_id, @user_id)

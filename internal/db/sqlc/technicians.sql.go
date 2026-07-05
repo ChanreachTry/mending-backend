@@ -154,6 +154,22 @@ func (q *Queries) GetTechnicianByID(ctx context.Context, arg GetTechnicianByIDPa
 	return i, err
 }
 
+const getTechnicianShopServiceMode = `-- name: GetTechnicianShopServiceMode :one
+SELECT s.service_mode::text AS service_mode
+FROM technicians t
+JOIN shops s ON s.id = t.shop_id
+WHERE t.user_id = $1
+`
+
+// Used to render the correct set of service-mode sections (on-site/in-store)
+// on the technician's task list even when they have zero assigned tasks.
+func (q *Queries) GetTechnicianShopServiceMode(ctx context.Context, userID uuid.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, getTechnicianShopServiceMode, userID)
+	var service_mode string
+	err := row.Scan(&service_mode)
+	return service_mode, err
+}
+
 const getTechnicianUserID = `-- name: GetTechnicianUserID :one
 SELECT user_id FROM technicians WHERE id = $1
 `

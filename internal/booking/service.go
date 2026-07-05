@@ -29,6 +29,7 @@ type Service interface {
 	CreateCustomerRescheduleRequest(ctx context.Context, customerID, bookingID uuid.UUID, proposedTime time.Time, reason string) (*RescheduleInfo, error)
 
 	// Technician operations
+	GetTechnicianShopServiceMode(ctx context.Context, technicianUserID uuid.UUID) (string, error)
 	ListTechnicianTasks(ctx context.Context, technicianUserID uuid.UUID) ([]TechnicianTaskInfo, error)
 	GetTechnicianTask(ctx context.Context, taskID, technicianUserID uuid.UUID) (*TechnicianTaskDetail, error)
 	AdvanceTechnicianTaskStatus(ctx context.Context, taskID, technicianUserID uuid.UUID, newStatus BookingStatus) error
@@ -794,6 +795,13 @@ func (s *service) requireActiveTechnician(ctx context.Context, technicianUserID 
 		return ErrTechnicianNotActive
 	}
 	return nil
+}
+
+func (s *service) GetTechnicianShopServiceMode(ctx context.Context, technicianUserID uuid.UUID) (string, error) {
+	if err := s.requireActiveTechnician(ctx, technicianUserID); err != nil {
+		return "", err
+	}
+	return s.repo.GetTechnicianShopServiceMode(ctx, technicianUserID)
 }
 
 func (s *service) ListTechnicianTasks(ctx context.Context, technicianUserID uuid.UUID) ([]TechnicianTaskInfo, error) {

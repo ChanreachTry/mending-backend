@@ -63,6 +63,7 @@ func RegisterRoutes(
 
 	techGrp := api.Group("/technician", requireAuth, middleware.RequireRole("technician"))
 	{
+		techGrp.GET("/shop", h.getTechnicianShop)
 		techGrp.GET("/tasks", h.listTechnicianTasks)
 		techGrp.GET("/tasks/:id", h.getTechnicianTask)
 		techGrp.POST("/tasks/:id/status", h.advanceTechnicianTaskStatus)

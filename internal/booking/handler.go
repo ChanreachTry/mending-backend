@@ -522,6 +522,24 @@ func (h *Handler) respondRescheduleRequest(c *gin.Context) {
 
 // ---- Technician handlers ----
 
+// getTechnicianShop handles GET /technician/shop
+func (h *Handler) getTechnicianShop(c *gin.Context) {
+	claims := mustClaims(c)
+
+	serviceMode, err := h.svc.GetTechnicianShopServiceMode(c.Request.Context(), claims.UserID)
+	if err != nil {
+		if errors.Is(err, ErrTechnicianNotActive) {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		h.logger.Error("get technician shop failed", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get shop"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"service_mode": serviceMode})
+}
+
 // listTechnicianTasks handles GET /technician/tasks
 func (h *Handler) listTechnicianTasks(c *gin.Context) {
 	claims := mustClaims(c)

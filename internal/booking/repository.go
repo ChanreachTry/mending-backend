@@ -25,6 +25,7 @@ type Repository interface {
 	ListCustomerBookings(ctx context.Context, customerID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error)
 	ListShopBookings(ctx context.Context, shopID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error)
 	IsTechnicianUserActive(ctx context.Context, technicianUserID uuid.UUID) (bool, error)
+	GetTechnicianShopServiceMode(ctx context.Context, technicianUserID uuid.UUID) (string, error)
 	ListTechnicianTasks(ctx context.Context, technicianUserID uuid.UUID) ([]TechnicianTaskInfo, error)
 	GetTechnicianTask(ctx context.Context, taskID, technicianUserID uuid.UUID) (*TechnicianTaskDetail, error)
 	AdvanceTechnicianTaskStatus(ctx context.Context, taskID, technicianUserID uuid.UUID, newStatus BookingStatus) error
@@ -1159,6 +1160,18 @@ func (r *repository) IsTechnicianUserActive(ctx context.Context, technicianUserI
 		return false, fmt.Errorf("check technician active: %w", err)
 	}
 	return active, nil
+}
+
+// GetTechnicianShopServiceMode returns the service_mode of the shop the
+// technician belongs to, independent of whether they have any assigned
+// tasks — used to render the correct on-site/in-store sections even for a
+// technician with an empty task list.
+func (r *repository) GetTechnicianShopServiceMode(ctx context.Context, technicianUserID uuid.UUID) (string, error) {
+	serviceMode, err := sqlc.New(r.pool).GetTechnicianShopServiceMode(ctx, technicianUserID)
+	if err != nil {
+		return "", fmt.Errorf("get technician shop service mode: %w", err)
+	}
+	return serviceMode, nil
 }
 
 // ListTechnicianTasks returns all bookings assigned to the technician with the given user ID.
