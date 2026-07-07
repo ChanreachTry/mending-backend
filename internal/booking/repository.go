@@ -1258,6 +1258,10 @@ func (r *repository) ListTechnicianTasks(ctx context.Context, technicianUserID u
 			actualDurationMinutes := int(row.ActualDurationMinutes)
 			info.ActualDurationMinutes = &actualDurationMinutes
 		}
+		if row.CompletedAtEpoch >= 0 {
+			completedAt := time.Unix(row.CompletedAtEpoch, 0).UTC()
+			info.CompletedAt = &completedAt
+		}
 		tasks = append(tasks, info)
 	}
 	return tasks, nil

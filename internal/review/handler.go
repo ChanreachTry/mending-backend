@@ -158,8 +158,13 @@ func (h *Handler) parseReviewForm(c *gin.Context) (rating int, comment *string, 
 		c.JSON(http.StatusBadRequest, gin.H{"error": "rating must be an integer between 1 and 5"})
 		return 0, nil, false, false
 	}
-	if raw := c.PostForm("comment"); raw != "" {
-		comment = &raw
+	normalized, err := validation.ValidateReviewComment(c.PostForm("comment"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return 0, nil, false, false
+	}
+	if normalized != "" {
+		comment = &normalized
 	}
 	isAnonymous = c.PostForm("is_anonymous") == "true"
 	return rating, comment, isAnonymous, true

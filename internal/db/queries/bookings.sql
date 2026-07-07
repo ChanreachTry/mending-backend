@@ -345,10 +345,13 @@ LEFT JOIN LATERAL (
     )::text[] AS full_names
 ) tech_all ON true
 LEFT JOIN LATERAL (
-    SELECT FLOOR(
+    SELECT ROUND(
         EXTRACT(EPOCH FROM (
             MIN(bsl.created_at) FILTER (WHERE bsl.status = 'completed') -
-            MIN(bsl.created_at) FILTER (WHERE bsl.status = 'repairing')
+            COALESCE(
+                MIN(bsl.created_at) FILTER (WHERE bsl.status = 'checking'),
+                MIN(bsl.created_at) FILTER (WHERE bsl.status = 'repairing')
+            )
         )) / 60
     )::int AS actual_duration_minutes
     FROM booking_status_logs bsl
@@ -428,7 +431,8 @@ SELECT b.id, b.code, s.name AS shop_name, s.service_mode::text AS shop_service_m
            0
        )::float8 AS estimated_max_total,
        COALESCE(inv.total, -1)::float8 AS invoice_total,
-       COALESCE(actual.actual_duration_minutes, -1)::int AS actual_duration_minutes
+       COALESCE(actual.actual_duration_minutes, -1)::int AS actual_duration_minutes,
+       COALESCE(EXTRACT(EPOCH FROM completed_log.completed_at), -1)::bigint AS completed_at_epoch
 FROM booking_assignments ba
 JOIN technicians t ON t.id = ba.technician_id
 JOIN bookings b ON b.id = ba.booking_id
@@ -440,20 +444,28 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) inv ON true
 LEFT JOIN LATERAL (
-    SELECT FLOOR(EXTRACT(EPOCH FROM (completed.completed_at - repairing.repairing_at)) / 60.0)::int AS actual_duration_minutes
+    SELECT MIN(created_at) AS completed_at
+    FROM booking_status_logs
+    WHERE booking_id = b.id AND status = 'completed'
+) completed_log ON true
+LEFT JOIN LATERAL (
+    SELECT ROUND(EXTRACT(EPOCH FROM (completed.completed_at - start_log.start_at)) / 60.0)::int AS actual_duration_minutes
     FROM (
-        SELECT MIN(created_at) AS repairing_at
+        SELECT COALESCE(
+            MIN(created_at) FILTER (WHERE status = 'checking'),
+            MIN(created_at) FILTER (WHERE status = 'repairing')
+        ) AS start_at
         FROM booking_status_logs
-        WHERE booking_id = b.id AND status = 'repairing'
-    ) repairing
+        WHERE booking_id = b.id
+    ) start_log
     CROSS JOIN (
         SELECT MIN(created_at) AS completed_at
         FROM booking_status_logs
         WHERE booking_id = b.id AND status = 'completed'
     ) completed
-    WHERE repairing.repairing_at IS NOT NULL
+    WHERE start_log.start_at IS NOT NULL
       AND completed.completed_at IS NOT NULL
-      AND completed.completed_at >= repairing.repairing_at
+      AND completed.completed_at >= start_log.start_at
 ) actual ON true
 WHERE t.user_id = @technician_user_id
 ORDER BY b.scheduled_time DESC;

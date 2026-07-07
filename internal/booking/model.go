@@ -152,6 +152,7 @@ type TechnicianTaskInfo struct {
 	InvoiceTotal            *float64      `json:"invoice_total,omitempty"`
 	ActualDurationMinutes   *int          `json:"actual_duration_minutes,omitempty"`
 	UpdatedAt               time.Time     `json:"updated_at"`
+	CompletedAt             *time.Time    `json:"completed_at,omitempty"`
 }
 
 // AssignedTechnicianBrief is used in the technician task detail view.
