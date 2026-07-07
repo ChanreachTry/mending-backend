@@ -479,7 +479,7 @@ JOIN users cu ON cu.id = b.customer_id
 WHERE b.id = @booking_id AND t.user_id = @technician_user_id;
 
 -- name: ListTaskAssignedTechnicians :many
-SELECT t.id, u.full_name, COALESCE(u.phone_number, '') AS phone_number,
+SELECT t.id, u.id AS user_id, u.full_name, COALESCE(u.phone_number, '') AS phone_number,
        COALESCE(u.profile_image_url, '') AS profile_image_url, t.is_active
 FROM booking_assignments ba
 JOIN technicians t ON t.id = ba.technician_id
@@ -488,10 +488,13 @@ WHERE ba.booking_id = @booking_id
 ORDER BY ba.assigned_at ASC;
 
 -- name: ListBookingStatusLogs :many
-SELECT id, status::text, note, created_at
-FROM booking_status_logs
-WHERE booking_id = @booking_id
-ORDER BY created_at ASC;
+SELECT bsl.id AS id, bsl.status::text AS status, bsl.note AS note, bsl.created_at AS created_at,
+       u.full_name AS technician_name, u.id AS technician_user_id
+FROM booking_status_logs bsl
+LEFT JOIN technicians t ON t.id = bsl.technician_id
+LEFT JOIN users u ON u.id = t.user_id
+WHERE bsl.booking_id = @booking_id
+ORDER BY bsl.created_at ASC;
 
 -- name: InsertBookingStatusLog :exec
 INSERT INTO booking_status_logs (booking_id, status, note)
@@ -514,9 +517,9 @@ INSERT INTO invoices (code, booking_id) VALUES (@code, @booking_id) ON CONFLICT 
 
 -- name: InsertInvoiceItemsFromBookingServices :exec
 INSERT INTO invoice_items
-       (invoice_id, name, quantity, unit_price, sort_order)
+       (invoice_id, name, quantity, unit_price, sort_order, booking_service_id)
 SELECT @invoice_id, bs.service_name, bs.quantity, bs.min_price,
-       ROW_NUMBER() OVER (ORDER BY bs.added_at)
+       ROW_NUMBER() OVER (ORDER BY bs.added_at), bs.id
 FROM   booking_services bs
 WHERE  bs.booking_id = @booking_id AND bs.status != 'cancelled';
 

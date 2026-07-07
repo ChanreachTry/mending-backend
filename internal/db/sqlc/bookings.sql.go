@@ -861,7 +861,7 @@ type InsertBookingServiceParams struct {
 	MaxPrice          string      `json:"max_price"`
 	ServiceType       ServiceType `json:"service_type"`
 	Quantity          int32       `json:"quantity"`
-	EstimatedDuration int32       `json:"estimated_duration"`
+	EstimatedDuration pgtype.Int4 `json:"estimated_duration"`
 }
 
 func (q *Queries) InsertBookingService(ctx context.Context, arg InsertBookingServiceParams) error {
@@ -948,9 +948,9 @@ func (q *Queries) InsertInvoiceIfNotExists(ctx context.Context, arg InsertInvoic
 
 const insertInvoiceItemsFromBookingServices = `-- name: InsertInvoiceItemsFromBookingServices :exec
 INSERT INTO invoice_items
-       (invoice_id, name, quantity, unit_price, sort_order)
+       (invoice_id, name, quantity, unit_price, sort_order, booking_service_id)
 SELECT $1, bs.service_name, bs.quantity, bs.min_price,
-       ROW_NUMBER() OVER (ORDER BY bs.added_at)
+       ROW_NUMBER() OVER (ORDER BY bs.added_at), bs.id
 FROM   booking_services bs
 WHERE  bs.booking_id = $2 AND bs.status != 'cancelled'
 `
@@ -1207,7 +1207,7 @@ type ListBookingServiceLinesRow struct {
 	MaxPrice          string      `json:"max_price"`
 	BsServiceType     string      `json:"bs_service_type"`
 	Quantity          int32       `json:"quantity"`
-	EstimatedDuration int32       `json:"estimated_duration"`
+	EstimatedDuration pgtype.Int4 `json:"estimated_duration"`
 	BsStatus          string      `json:"bs_status"`
 }
 
@@ -1243,17 +1243,22 @@ func (q *Queries) ListBookingServiceLines(ctx context.Context, bookingID uuid.UU
 }
 
 const listBookingStatusLogs = `-- name: ListBookingStatusLogs :many
-SELECT id, status::text, note, created_at
-FROM booking_status_logs
-WHERE booking_id = $1
-ORDER BY created_at ASC
+SELECT bsl.id AS id, bsl.status::text AS status, bsl.note AS note, bsl.created_at AS created_at,
+       u.full_name AS technician_name, u.id AS technician_user_id
+FROM booking_status_logs bsl
+LEFT JOIN technicians t ON t.id = bsl.technician_id
+LEFT JOIN users u ON u.id = t.user_id
+WHERE bsl.booking_id = $1
+ORDER BY bsl.created_at ASC
 `
 
 type ListBookingStatusLogsRow struct {
-	ID        uuid.UUID   `json:"id"`
-	Status    string      `json:"status"`
-	Note      pgtype.Text `json:"note"`
-	CreatedAt time.Time   `json:"created_at"`
+	ID               uuid.UUID   `json:"id"`
+	Status           string      `json:"status"`
+	Note             pgtype.Text `json:"note"`
+	CreatedAt        time.Time   `json:"created_at"`
+	TechnicianName   pgtype.Text `json:"technician_name"`
+	TechnicianUserID pgtype.UUID `json:"technician_user_id"`
 }
 
 func (q *Queries) ListBookingStatusLogs(ctx context.Context, bookingID uuid.UUID) ([]ListBookingStatusLogsRow, error) {
@@ -1270,6 +1275,8 @@ func (q *Queries) ListBookingStatusLogs(ctx context.Context, bookingID uuid.UUID
 			&i.Status,
 			&i.Note,
 			&i.CreatedAt,
+			&i.TechnicianName,
+			&i.TechnicianUserID,
 		); err != nil {
 			return nil, err
 		}
@@ -1666,7 +1673,7 @@ func (q *Queries) ListShopBusyWindows(ctx context.Context, arg ListShopBusyWindo
 }
 
 const listTaskAssignedTechnicians = `-- name: ListTaskAssignedTechnicians :many
-SELECT t.id, u.full_name, COALESCE(u.phone_number, '') AS phone_number,
+SELECT t.id, u.id AS user_id, u.full_name, COALESCE(u.phone_number, '') AS phone_number,
        COALESCE(u.profile_image_url, '') AS profile_image_url, t.is_active
 FROM booking_assignments ba
 JOIN technicians t ON t.id = ba.technician_id
@@ -1677,6 +1684,7 @@ ORDER BY ba.assigned_at ASC
 
 type ListTaskAssignedTechniciansRow struct {
 	ID              uuid.UUID `json:"id"`
+	UserID          uuid.UUID `json:"user_id"`
 	FullName        string    `json:"full_name"`
 	PhoneNumber     string    `json:"phone_number"`
 	ProfileImageUrl string    `json:"profile_image_url"`
@@ -1694,6 +1702,7 @@ func (q *Queries) ListTaskAssignedTechnicians(ctx context.Context, bookingID uui
 		var i ListTaskAssignedTechniciansRow
 		if err := rows.Scan(
 			&i.ID,
+			&i.UserID,
 			&i.FullName,
 			&i.PhoneNumber,
 			&i.ProfileImageUrl,

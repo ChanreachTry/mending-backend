@@ -586,18 +586,19 @@ type BookingService struct {
 	MaxPrice          pgtype.Numeric       `json:"max_price"`
 	ServiceType       ServiceType          `json:"service_type"`
 	Quantity          int32                `json:"quantity"`
-	EstimatedDuration int32                `json:"estimated_duration"`
+	EstimatedDuration pgtype.Int4          `json:"estimated_duration"`
 	Status            BookingServiceStatus `json:"status"`
 	IsAddon           bool                 `json:"is_addon"`
 	AddedAt           time.Time            `json:"added_at"`
 }
 
 type BookingStatusLog struct {
-	ID        uuid.UUID     `json:"id"`
-	BookingID uuid.UUID     `json:"booking_id"`
-	Status    BookingStatus `json:"status"`
-	Note      pgtype.Text   `json:"note"`
-	CreatedAt time.Time     `json:"created_at"`
+	ID           uuid.UUID     `json:"id"`
+	BookingID    uuid.UUID     `json:"booking_id"`
+	Status       BookingStatus `json:"status"`
+	Note         pgtype.Text   `json:"note"`
+	TechnicianID pgtype.UUID   `json:"technician_id"`
+	CreatedAt    time.Time     `json:"created_at"`
 }
 
 type Category struct {
@@ -629,14 +630,15 @@ type Invoice struct {
 }
 
 type InvoiceItem struct {
-	ID        uuid.UUID      `json:"id"`
-	InvoiceID uuid.UUID      `json:"invoice_id"`
-	Name      string         `json:"name"`
-	Quantity  int32          `json:"quantity"`
-	UnitPrice pgtype.Numeric `json:"unit_price"`
-	SortOrder int32          `json:"sort_order"`
-	CreatedAt time.Time      `json:"created_at"`
-	UpdatedAt time.Time      `json:"updated_at"`
+	ID               uuid.UUID      `json:"id"`
+	InvoiceID        uuid.UUID      `json:"invoice_id"`
+	Name             string         `json:"name"`
+	Quantity         int32          `json:"quantity"`
+	UnitPrice        pgtype.Numeric `json:"unit_price"`
+	SortOrder        int32          `json:"sort_order"`
+	BookingServiceID pgtype.UUID    `json:"booking_service_id"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
 }
 
 type Notification struct {

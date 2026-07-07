@@ -8,12 +8,13 @@ import (
 )
 
 var (
-	ErrInvoiceNotFound         = errors.New("invoice not found")
-	ErrFinalized               = errors.New("invoice is already finalized and cannot be modified")
-	ErrForbidden               = errors.New("not authorized to perform this action")
-	ErrNotCompleted            = errors.New("booking must be completed before finalizing the invoice")
-	ErrNotEditableByTechnician = errors.New("invoice can only be edited by a technician while the booking is in checking status")
-	ErrUnpricedItems           = errors.New("invoice has items without a price set; ask the shop owner to set prices before finalizing")
+	ErrInvoiceNotFound             = errors.New("invoice not found")
+	ErrFinalized                   = errors.New("invoice is already finalized and cannot be modified")
+	ErrForbidden                   = errors.New("not authorized to perform this action")
+	ErrNotCompleted                = errors.New("booking must be completed before finalizing the invoice")
+	ErrNotEditableByTechnician     = errors.New("invoice can only be edited by a technician while the booking is in checking status")
+	ErrUnpricedItems               = errors.New("invoice has items without a price set; ask the shop owner to set prices before finalizing")
+	ErrCannotRemoveOriginalService = errors.New("only the shop owner can remove an originally booked service")
 )
 
 // unsetUnitPrice marks an invoice item whose price has not been set by the
@@ -22,14 +23,27 @@ var (
 const unsetUnitPrice = -1
 
 type InvoiceItem struct {
-	ID        uuid.UUID `json:"id"`
-	InvoiceID uuid.UUID `json:"invoice_id"`
-	Name      string    `json:"name"`
-	Quantity  int       `json:"quantity"`
-	UnitPrice string    `json:"unit_price"`
-	SortOrder int       `json:"sort_order"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID               uuid.UUID  `json:"id"`
+	InvoiceID        uuid.UUID  `json:"invoice_id"`
+	Name             string     `json:"name"`
+	Quantity         int        `json:"quantity"`
+	UnitPrice        string     `json:"unit_price"`
+	SortOrder        int        `json:"sort_order"`
+	BookingServiceID *uuid.UUID `json:"booking_service_id,omitempty"`
+	// IsAddon reports whether this line is removable by any assigned
+	// technician (added after the original booking request) as opposed to
+	// one of the customer's originally booked services, which only the shop
+	// owner may remove. Legacy rows with no booking_service_id link (from
+	// before this was tracked) default to true/removable.
+	IsAddon bool `json:"is_addon"`
+	// IsCancelled reports whether the shop owner cancelled this originally
+	// booked service. Unlike a removed addon (which is deleted outright),
+	// a cancelled original's line stays on the invoice — excluded from the
+	// subtotal — so there's a visible record of what was originally
+	// requested and later waived.
+	IsCancelled bool      `json:"is_cancelled"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type Invoice struct {
@@ -46,10 +60,14 @@ type Invoice struct {
 }
 
 // ReplaceItemInput is one line item in a full invoice item-list replacement.
+// ID (when it matches an existing item) tells the backend which row this
+// line represents, so removed items (present before, absent now) can be
+// detected and their linked booking_services row cancelled/removed.
 type ReplaceItemInput struct {
-	Name      string  `json:"name"       binding:"required"`
-	Quantity  int     `json:"quantity"   binding:"required,min=1"`
-	UnitPrice float64 `json:"unit_price" binding:"min=-1"`
+	ID        *uuid.UUID `json:"id,omitempty"`
+	Name      string     `json:"name"       binding:"required"`
+	Quantity  int        `json:"quantity"   binding:"required,min=1"`
+	UnitPrice float64    `json:"unit_price" binding:"min=-1"`
 }
 
 // ReplaceItemsInput carries the full desired item list and discount for

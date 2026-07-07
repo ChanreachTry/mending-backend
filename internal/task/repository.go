@@ -24,6 +24,7 @@ type Repository interface {
 	AddNote(ctx context.Context, bookingID, technicianID uuid.UUID, note string) (*StatusLog, error)
 	GetCustomerIDAndCode(ctx context.Context, bookingID uuid.UUID) (customerID uuid.UUID, code string, err error)
 	GetTechnicianName(ctx context.Context, technicianID uuid.UUID) (string, error)
+	GetAssignedTechnicianUserIDs(ctx context.Context, bookingID uuid.UUID) ([]uuid.UUID, error)
 	CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error
 }
 
@@ -522,10 +523,10 @@ func (r *repository) AddNote(ctx context.Context, bookingID, technicianID uuid.U
 	var sl StatusLog
 	var scannedNote pgtype.Text
 	if err := r.pool.QueryRow(ctx,
-		`INSERT INTO booking_status_logs (booking_id, status, note)
-		 VALUES ($1, $2::booking_status, $3)
+		`INSERT INTO booking_status_logs (booking_id, status, note, technician_id)
+		 VALUES ($1, $2::booking_status, $3, $4)
 		 RETURNING id, status::text, note, created_at`,
-		bookingID, currentStatus, note,
+		bookingID, currentStatus, note, technicianID,
 	).Scan(&sl.ID, &sl.Status, &scannedNote, &sl.CreatedAt); err != nil {
 		return nil, fmt.Errorf("insert note: %w", err)
 	}
@@ -567,6 +568,31 @@ func (r *repository) GetCustomerIDAndCode(ctx context.Context, bookingID uuid.UU
 		return uuid.Nil, "", fmt.Errorf("get booking customer: %w", err)
 	}
 	return customerID, code, nil
+}
+
+// GetAssignedTechnicianUserIDs returns the user IDs of every technician
+// assigned to the booking, used to fan a status/note update out to
+// co-assigned technicians other than whoever made the change.
+func (r *repository) GetAssignedTechnicianUserIDs(ctx context.Context, bookingID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT t.user_id
+		FROM booking_assignments ba
+		JOIN technicians t ON t.id = ba.technician_id
+		WHERE ba.booking_id = $1
+	`, bookingID)
+	if err != nil {
+		return nil, fmt.Errorf("get assigned technician user ids: %w", err)
+	}
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan technician user id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // CreateNotification persists a notification row for the notifications page

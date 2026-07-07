@@ -85,6 +85,19 @@ func (s *service) notifyInvoiceEdited(ctx context.Context, bookingID, actorUserI
 		Body:     fmt.Sprintf("The technician updated the invoice for booking %s.", parties.Code),
 		Metadata: metadata,
 	})
+	for _, techUserID := range parties.TechnicianUserIDs {
+		if techUserID == actorUserID {
+			continue
+		}
+		s.notify(techUserID, notification.Event{
+			ID:       bookingID.String(),
+			Role:     "technician",
+			Type:     "invoice_updated",
+			Title:    "Invoice Updated",
+			Body:     fmt.Sprintf("A co-assigned technician updated the invoice for booking %s.", parties.Code),
+			Metadata: metadata,
+		})
+	}
 	s.notify(parties.CustomerID, notification.Event{
 		ID:       bookingID.String(),
 		Role:     "customer",

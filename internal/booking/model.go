@@ -58,13 +58,14 @@ type ServiceDetail struct {
 	MaxPrice          *string    `json:"max_price,omitempty"`
 	ServiceType       string     `json:"service_type"`
 	Quantity          int        `json:"quantity"`
-	EstimatedDuration int        `json:"estimated_duration"`
+	EstimatedDuration *int       `json:"estimated_duration,omitempty"`
 	Status            string     `json:"status"`
 }
 
 // TechnicianBrief is a compact summary of the assigned technician.
 type TechnicianBrief struct {
 	ID              uuid.UUID `json:"id"`
+	UserID          uuid.UUID `json:"user_id"`
 	FullName        string    `json:"full_name"`
 	Phone           string    `json:"phone,omitempty"`
 	ProfileImageURL string    `json:"profile_image_url,omitempty"`
@@ -156,6 +157,7 @@ type TechnicianTaskInfo struct {
 // AssignedTechnicianBrief is used in the technician task detail view.
 type AssignedTechnicianBrief struct {
 	ID              uuid.UUID `json:"id"`
+	UserID          uuid.UUID `json:"user_id"`
 	FullName        string    `json:"full_name"`
 	Phone           string    `json:"phone,omitempty"`
 	ProfileImageURL string    `json:"profile_image_url,omitempty"`
@@ -164,10 +166,12 @@ type AssignedTechnicianBrief struct {
 
 // BookingStatusLog is one entry from booking_status_logs.
 type BookingStatusLog struct {
-	ID        uuid.UUID `json:"id"`
-	Status    string    `json:"status"`
-	Note      *string   `json:"note,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID               uuid.UUID  `json:"id"`
+	Status           string     `json:"status"`
+	Note             *string    `json:"note,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	TechnicianName   *string    `json:"technician_name,omitempty"`
+	TechnicianUserID *uuid.UUID `json:"technician_user_id,omitempty"`
 }
 
 // TechnicianTaskDetail is returned for the single-task detail endpoint.

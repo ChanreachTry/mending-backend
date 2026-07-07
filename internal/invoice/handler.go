@@ -111,6 +111,8 @@ func (h *Handler) handleErr(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrNotEditableByTechnician):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrCannotRemoveOriginalService):
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrUnpricedItems):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	default:

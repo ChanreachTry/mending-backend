@@ -489,7 +489,7 @@ func (r *repository) CreateBooking(ctx context.Context, input CreateBookingInput
 			MaxPrice:          maxPrice,
 			ServiceType:       sqlc.ServiceType(s.serviceType),
 			Quantity:          int32(si.Quantity),
-			EstimatedDuration: int32(s.estimatedDuration),
+			EstimatedDuration: pgtype.Int4{Int32: int32(s.estimatedDuration), Valid: true},
 		}); err != nil {
 			return nil, uuid.Nil, fmt.Errorf("insert booking service: %w", err)
 		}
@@ -683,6 +683,14 @@ func (r *repository) fetchStatusLogs(ctx context.Context, bookingID uuid.UUID) (
 			note := row.Note.String
 			sl.Note = &note
 		}
+		if row.TechnicianName.Valid {
+			name := row.TechnicianName.String
+			sl.TechnicianName = &name
+		}
+		if row.TechnicianUserID.Valid {
+			userID := uuid.UUID(row.TechnicianUserID.Bytes)
+			sl.TechnicianUserID = &userID
+		}
 		logs = append(logs, sl)
 	}
 	return logs, nil
@@ -729,14 +737,17 @@ func (r *repository) fetchServices(ctx context.Context, bookingID uuid.UUID) ([]
 	svcs := make([]ServiceDetail, 0, len(rows))
 	for _, row := range rows {
 		sd := ServiceDetail{
-			ID:                row.ID,
-			ServiceName:       row.ServiceName,
-			PricingMode:       row.BsPricingMode,
-			MinPrice:          row.BsMinPrice,
-			ServiceType:       row.BsServiceType,
-			Quantity:          int(row.Quantity),
-			EstimatedDuration: int(row.EstimatedDuration),
-			Status:            row.BsStatus,
+			ID:          row.ID,
+			ServiceName: row.ServiceName,
+			PricingMode: row.BsPricingMode,
+			MinPrice:    row.BsMinPrice,
+			ServiceType: row.BsServiceType,
+			Quantity:    int(row.Quantity),
+			Status:      row.BsStatus,
+		}
+		if row.EstimatedDuration.Valid {
+			duration := int(row.EstimatedDuration.Int32)
+			sd.EstimatedDuration = &duration
 		}
 		if row.ServiceID.Valid {
 			id := uuid.UUID(row.ServiceID.Bytes)
@@ -760,6 +771,7 @@ func (r *repository) fetchAssignedTechnicians(ctx context.Context, bookingID uui
 	for _, row := range rows {
 		techs = append(techs, TechnicianBrief{
 			ID:              row.ID,
+			UserID:          row.UserID,
 			FullName:        row.FullName,
 			Phone:           row.PhoneNumber,
 			ProfileImageURL: row.ProfileImageUrl,
@@ -988,11 +1000,28 @@ func (r *repository) CancelBookingAsCustomer(ctx context.Context, bookingID, cus
 	if !customerCancelAllowed(BookingStatus(status), BookingType(bookingType)) {
 		return uuid.Nil, ErrInvalidBookingStatus
 	}
-	if err := sqlc.New(r.pool).CancelBookingWithReason(ctx, sqlc.CancelBookingWithReasonParams{
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	qtx := sqlc.New(tx)
+
+	if err := qtx.CancelBookingWithReason(ctx, sqlc.CancelBookingWithReasonParams{
 		Reason: pgtype.Text{String: reason, Valid: true}, ID: bookingID,
 	}); err != nil {
 		return uuid.Nil, fmt.Errorf("cancel booking: %w", err)
 	}
+	if err := qtx.InsertBookingStatusLog(ctx, sqlc.InsertBookingStatusLogParams{
+		BookingID: bookingID, Status: sqlc.BookingStatus(StatusCancelled), Note: reason,
+	}); err != nil {
+		return uuid.Nil, fmt.Errorf("log status: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, fmt.Errorf("commit tx: %w", err)
+	}
+
 	r.expirePendingReschedule(ctx, bookingID)
 	return ownerUserID, nil
 }
@@ -1012,11 +1041,28 @@ func (r *repository) CancelBookingAsOwner(ctx context.Context, bookingID, shopID
 	if !ownerCancelAllowed(BookingStatus(status)) {
 		return uuid.Nil, ErrInvalidBookingStatus
 	}
-	if err := sqlc.New(r.pool).CancelBookingWithReason(ctx, sqlc.CancelBookingWithReasonParams{
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	qtx := sqlc.New(tx)
+
+	if err := qtx.CancelBookingWithReason(ctx, sqlc.CancelBookingWithReasonParams{
 		Reason: pgtype.Text{String: reason, Valid: true}, ID: bookingID,
 	}); err != nil {
 		return uuid.Nil, fmt.Errorf("cancel booking: %w", err)
 	}
+	if err := qtx.InsertBookingStatusLog(ctx, sqlc.InsertBookingStatusLogParams{
+		BookingID: bookingID, Status: sqlc.BookingStatus(StatusCancelled), Note: reason,
+	}); err != nil {
+		return uuid.Nil, fmt.Errorf("log status: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, fmt.Errorf("commit tx: %w", err)
+	}
+
 	r.expirePendingReschedule(ctx, bookingID)
 	return customerID, nil
 }
@@ -1266,6 +1312,7 @@ func (r *repository) GetTechnicianTask(ctx context.Context, taskID, technicianUs
 	for _, tr := range techRows {
 		d.AssignedTechnicians = append(d.AssignedTechnicians, AssignedTechnicianBrief{
 			ID:              tr.ID,
+			UserID:          tr.UserID,
 			FullName:        tr.FullName,
 			Phone:           tr.PhoneNumber,
 			ProfileImageURL: tr.ProfileImageUrl,
@@ -1283,6 +1330,14 @@ func (r *repository) GetTechnicianTask(ctx context.Context, taskID, technicianUs
 		if lr.Note.Valid {
 			note := lr.Note.String
 			sl.Note = &note
+		}
+		if lr.TechnicianName.Valid {
+			name := lr.TechnicianName.String
+			sl.TechnicianName = &name
+		}
+		if lr.TechnicianUserID.Valid {
+			userID := uuid.UUID(lr.TechnicianUserID.Bytes)
+			sl.TechnicianUserID = &userID
 		}
 		d.StatusLogs = append(d.StatusLogs, sl)
 	}

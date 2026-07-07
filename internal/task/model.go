@@ -48,10 +48,11 @@ type TaskFilter struct {
 
 // StatusLog is one entry from booking_status_logs.
 type StatusLog struct {
-	ID        uuid.UUID `json:"id"`
-	Status    string    `json:"status"`
-	Note      *string   `json:"note,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID             uuid.UUID `json:"id"`
+	Status         string    `json:"status"`
+	Note           *string   `json:"note,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	TechnicianName *string   `json:"technician_name,omitempty"`
 }
 
 // ServiceItem is one service line within a task.

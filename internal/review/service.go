@@ -2,7 +2,6 @@ package review
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -35,36 +34,6 @@ func NewService(repo Repository, store storage.Storage, hub *notification.Hub, l
 	return &service{repo: repo, store: store, hub: hub, logger: logger}
 }
 
-func (s *service) notify(userID uuid.UUID, event notification.Event) {
-	if err := s.repo.CreateNotification(context.Background(), userID, event.Role, event.Type, event.Title, event.Body, event.Metadata); err != nil {
-		s.logger.Error("failed to persist review notification",
-			zap.String("user_id", userID.String()),
-			zap.String("type", event.Type),
-			zap.Error(err),
-		)
-	}
-	go s.hub.Publish(userID, event)
-}
-
-// notifyOwner tells the shop owner about a review change on their shop —
-// the owner doesn't make these changes themselves, so they'd otherwise have
-// no signal a review was created, edited, or removed.
-func (s *service) notifyOwner(ctx context.Context, shopID, bookingID uuid.UUID, eventType, title, body string) {
-	ownerUserID, err := s.repo.GetShopOwnerUserID(ctx, shopID)
-	if err != nil {
-		s.logger.Error("failed to fetch shop owner for review notification", zap.Error(err))
-		return
-	}
-	s.notify(ownerUserID, notification.Event{
-		ID:       bookingID.String(),
-		Role:     "shop_owner",
-		Type:     eventType,
-		Title:    title,
-		Body:     body,
-		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
-	})
-}
-
 func (s *service) ListShopReviews(ctx context.Context, shopID uuid.UUID, f ReviewFilter) ([]Review, int64, error) {
 	return s.repo.ListShopReviews(ctx, shopID, f)
 }
@@ -74,19 +43,7 @@ func (s *service) GetByBookingID(ctx context.Context, bookingID uuid.UUID) (*Rev
 }
 
 func (s *service) CreateReview(ctx context.Context, customerID, bookingID uuid.UUID, rating int, comment *string, isAnonymous bool, imageURLs []string) (*Review, error) {
-	rv, err := s.repo.CreateReview(ctx, customerID, bookingID, rating, comment, isAnonymous, imageURLs)
-	if err != nil {
-		return nil, err
-	}
-
-	reviewerName := "A customer"
-	if !isAnonymous && rv.ReviewerName != nil && *rv.ReviewerName != "" {
-		reviewerName = *rv.ReviewerName
-	}
-	s.notifyOwner(ctx, rv.ShopID, bookingID, "review_created", "New Review",
-		fmt.Sprintf("%s left a %d-star review for your shop.", reviewerName, rating))
-
-	return rv, nil
+	return s.repo.CreateReview(ctx, customerID, bookingID, rating, comment, isAnonymous, imageURLs)
 }
 
 func (s *service) UpdateReview(ctx context.Context, customerID, bookingID uuid.UUID, rating int, comment *string, isAnonymous bool, removeImageIDs []uuid.UUID, newImageURLs []string) (*Review, error) {
@@ -101,18 +58,11 @@ func (s *service) UpdateReview(ctx context.Context, customerID, bookingID uuid.U
 		}
 	}
 
-	reviewerName := "A customer"
-	if !isAnonymous && rv.ReviewerName != nil && *rv.ReviewerName != "" {
-		reviewerName = *rv.ReviewerName
-	}
-	s.notifyOwner(ctx, rv.ShopID, bookingID, "review_updated", "Review Updated",
-		fmt.Sprintf("%s updated their review for your shop to %d stars.", reviewerName, rating))
-
 	return rv, nil
 }
 
 func (s *service) DeleteReview(ctx context.Context, customerID, bookingID uuid.UUID) error {
-	urls, shopID, err := s.repo.DeleteReview(ctx, bookingID, customerID)
+	urls, _, err := s.repo.DeleteReview(ctx, bookingID, customerID)
 	if err != nil {
 		return err
 	}
@@ -122,9 +72,6 @@ func (s *service) DeleteReview(ctx context.Context, customerID, bookingID uuid.U
 				zap.String("url", url), zap.Error(err))
 		}
 	}
-
-	s.notifyOwner(ctx, shopID, bookingID, "review_deleted", "Review Removed",
-		"A customer removed their review for your shop.")
 
 	return nil
 }

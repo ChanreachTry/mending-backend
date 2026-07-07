@@ -95,6 +95,7 @@ func (s *service) AddNote(ctx context.Context, userID, bookingID uuid.UUID, note
 	if techName == "" {
 		techName = "Technician"
 	}
+	sl.TechnicianName = &techName
 	s.notify(customerID, notification.Event{
 		ID:       bookingID.String(),
 		Role:     "customer",
@@ -103,6 +104,28 @@ func (s *service) AddNote(ctx context.Context, userID, bookingID uuid.UUID, note
 		Body:     fmt.Sprintf("%s: %s", techName, note),
 		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
 	})
+
+	// Also tell any other technician co-assigned to this booking — otherwise
+	// their task detail page has no way to know a note was added until they
+	// manually refresh.
+	if techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID); terr == nil {
+		for _, techUserID := range techUserIDs {
+			if techUserID == userID {
+				continue
+			}
+			s.notify(techUserID, notification.Event{
+				ID:       bookingID.String(),
+				Role:     "technician",
+				Type:     "booking_note_added",
+				Title:    "New Message On Task",
+				Body:     fmt.Sprintf("%s: %s", techName, note),
+				Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
+			})
+		}
+	} else {
+		s.logger.Error("failed to fetch co-assigned technicians for note notification", zap.Error(terr))
+	}
+
 	return sl, nil
 }
 

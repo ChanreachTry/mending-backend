@@ -713,6 +713,20 @@ func (s *service) CancelMyBooking(ctx context.Context, customerID, bookingID uui
 		Body:     "A customer has cancelled their booking.",
 		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
 	})
+	if techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID); terr == nil {
+		for _, techUserID := range techUserIDs {
+			s.notify(techUserID, notification.Event{
+				ID:       bookingID.String(),
+				Role:     "technician",
+				Type:     "booking_cancelled",
+				Title:    "Booking Cancelled",
+				Body:     "The customer has cancelled this booking.",
+				Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
+			})
+		}
+	} else {
+		s.logger.Error("failed to fetch technicians for cancellation notification", zap.Error(terr))
+	}
 	if detail, derr := s.repo.GetBookingDetailByID(ctx, bookingID); derr == nil {
 		ownerURL := fmt.Sprintf("%s/shop-owner/bookings/%s", s.srv.FrontendURL, bookingID)
 		go s.sendBookingCancelledEmail(detail, ownerUserID, "the customer", reason, ownerURL)
@@ -856,6 +870,27 @@ func (s *service) AdvanceTechnicianTaskStatus(ctx context.Context, taskID, techn
 		Body:     ownerBody,
 		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, taskID)),
 	})
+
+	// Also tell any other technician co-assigned to this booking — otherwise
+	// their task detail page has no way to know the status changed until
+	// they manually refresh.
+	if techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, taskID); terr == nil {
+		for _, techUserID := range techUserIDs {
+			if techUserID == technicianUserID {
+				continue
+			}
+			s.notify(techUserID, notification.Event{
+				ID:       taskID.String(),
+				Role:     "technician",
+				Type:     eventType,
+				Title:    ownerTitle,
+				Body:     ownerBody,
+				Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, taskID)),
+			})
+		}
+	} else {
+		s.logger.Error("failed to fetch co-assigned technicians for status notification", zap.Error(terr))
+	}
 
 	switch newStatus {
 	case StatusOnTheWay:
@@ -1140,6 +1175,20 @@ func (s *service) CancelShopBooking(ctx context.Context, ownerID, bookingID uuid
 		Body:     fmt.Sprintf("Your booking has been cancelled by the shop. Reason: %s", reason),
 		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
 	})
+	if techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID); terr == nil {
+		for _, techUserID := range techUserIDs {
+			s.notify(techUserID, notification.Event{
+				ID:       bookingID.String(),
+				Role:     "technician",
+				Type:     "booking_cancelled",
+				Title:    "Booking Cancelled",
+				Body:     "This booking has been cancelled by the shop.",
+				Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
+			})
+		}
+	} else {
+		s.logger.Error("failed to fetch technicians for cancellation notification", zap.Error(terr))
+	}
 	if detail, derr := s.repo.GetBookingAsOwner(ctx, bookingID, shopID); derr == nil {
 		customerURL := fmt.Sprintf("%s/customer/bookings/%s", s.srv.FrontendURL, bookingID)
 		go s.sendBookingCancelledEmail(detail, customerID, "the shop", reason, customerURL)
