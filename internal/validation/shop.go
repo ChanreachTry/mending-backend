@@ -153,6 +153,8 @@ func ValidateContacts(contacts []ContactInput) error {
 	if linkCount > maxLinkContacts {
 		return &ValidationError{Message: fmt.Sprintf("at most %d email or link contacts are allowed", maxLinkContacts)}
 	}
+	seenPhones := make(map[string]bool, phoneCount)
+	seenLinks := make(map[string]bool, linkCount)
 	for i := range contacts {
 		label, err := ValidateContactLabel(contacts[i].Label)
 		if err != nil {
@@ -164,6 +166,20 @@ func ValidateContacts(contacts []ContactInput) error {
 		}
 		contacts[i].Label = label
 		contacts[i].Value = value
+
+		switch contacts[i].Type {
+		case "phone":
+			if seenPhones[value] {
+				return &ValidationError{Message: "phone numbers must be unique"}
+			}
+			seenPhones[value] = true
+		case "email", "link":
+			key := strings.ToLower(value)
+			if seenLinks[key] {
+				return &ValidationError{Message: "emails and links must be unique"}
+			}
+			seenLinks[key] = true
+		}
 	}
 	return nil
 }
