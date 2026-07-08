@@ -105,6 +105,19 @@ func (s *service) AddNote(ctx context.Context, userID, bookingID uuid.UUID, note
 		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
 	})
 
+	if ownerUserID, oerr := s.repo.GetShopOwnerUserIDForBooking(ctx, bookingID); oerr == nil {
+		s.notify(ownerUserID, notification.Event{
+			ID:       bookingID.String(),
+			Role:     "shop_owner",
+			Type:     "booking_note_added",
+			Title:    "New Message On Booking",
+			Body:     fmt.Sprintf("%s: %s", techName, note),
+			Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
+		})
+	} else {
+		s.logger.Error("failed to fetch shop owner for note notification", zap.Error(oerr))
+	}
+
 	// Also tell any other technician co-assigned to this booking — otherwise
 	// their task detail page has no way to know a note was added until they
 	// manually refresh.

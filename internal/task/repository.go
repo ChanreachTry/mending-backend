@@ -23,6 +23,7 @@ type Repository interface {
 	SubmitRepairReport(ctx context.Context, bookingID, technicianID uuid.UUID, summary string, imageURLsByService map[uuid.UUID][]string) error
 	AddNote(ctx context.Context, bookingID, technicianID uuid.UUID, note string) (*StatusLog, error)
 	GetCustomerIDAndCode(ctx context.Context, bookingID uuid.UUID) (customerID uuid.UUID, code string, err error)
+	GetShopOwnerUserIDForBooking(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, error)
 	GetTechnicianName(ctx context.Context, technicianID uuid.UUID) (string, error)
 	GetAssignedTechnicianUserIDs(ctx context.Context, bookingID uuid.UUID) ([]uuid.UUID, error)
 	CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error
@@ -568,6 +569,25 @@ func (r *repository) GetCustomerIDAndCode(ctx context.Context, bookingID uuid.UU
 		return uuid.Nil, "", fmt.Errorf("get booking customer: %w", err)
 	}
 	return customerID, code, nil
+}
+
+// GetShopOwnerUserIDForBooking fetches the shop owner's user ID for a
+// booking, used to notify them when a technician adds a note.
+func (r *repository) GetShopOwnerUserIDForBooking(ctx context.Context, bookingID uuid.UUID) (uuid.UUID, error) {
+	var ownerUserID uuid.UUID
+	err := r.pool.QueryRow(ctx,
+		`SELECT s.owner_id FROM shops s
+		 JOIN bookings b ON b.shop_id = s.id
+		 WHERE b.id = $1`,
+		bookingID,
+	).Scan(&ownerUserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("get shop owner for booking: %w", err)
+	}
+	return ownerUserID, nil
 }
 
 // GetAssignedTechnicianUserIDs returns the user IDs of every technician
