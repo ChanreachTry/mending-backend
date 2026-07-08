@@ -36,6 +36,7 @@ func RegisterRoutes(
 	protected.GET("", h.getProfile)
 	protected.PATCH("", h.updateProfile)
 	protected.POST("/change-email", h.requestEmailChange)
+	protected.DELETE("/email", middleware.RequireRole("technician"), h.removeEmail)
 	protected.POST("/resend-verification-email", h.resendEmailVerification)
 
 	protected.PUT("/password", middleware.RequireRole("technician"), h.changePassword)

@@ -160,6 +160,22 @@ func (h *Handler) requestEmailChange(c *gin.Context) {
 	c.JSON(http.StatusOK, profileResponse(p))
 }
 
+func (h *Handler) removeEmail(c *gin.Context) {
+	userID := mustUserID(c)
+
+	p, err := h.svc.RemoveEmail(c.Request.Context(), userID)
+	if err != nil {
+		if errors.Is(err, ErrNoEmailOnFile) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		h.logger.Error("remove email", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to remove email"})
+		return
+	}
+	c.JSON(http.StatusOK, profileResponse(p))
+}
+
 func (h *Handler) resendEmailVerification(c *gin.Context) {
 	userID := mustUserID(c)
 

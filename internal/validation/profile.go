@@ -23,6 +23,27 @@ const (
 
 var usernamePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*$`)
 
+// khmerExcludedSymbols are Khmer-script punctuation/symbols that aren't part
+// of a name: ។ (khan/full stop), ៗ (lek too/repetition mark), ៛ (riel
+// currency sign), ៕ (bariyoosan), ៖ (camnuc pii kuuh), ៙ (phnaek muan),
+// ៚ (koomuut).
+var khmerExcludedSymbols = map[rune]bool{
+	'។': true, 'ៗ': true, '៛': true, '៕': true, '៖': true, '៙': true, '៚': true,
+}
+
+// isAllowedNameRune reports whether r may appear in a person or shop name:
+// English letters, Khmer-script characters, and spaces. Excluding
+// unicode.IsNumber (not requiring unicode.IsLetter) is deliberate: real
+// Khmer words rely on combining vowel/diacritic marks (category Mark, not
+// Letter) alongside base consonants, so requiring "letter" would wrongly
+// reject valid Khmer text. Digits (e.g. ០-៩) and a few non-name
+// punctuation/symbols are excluded explicitly instead.
+func isAllowedNameRune(r rune) bool {
+	isEnglishLetter := (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')
+	isKhmerNameChar := unicode.Is(unicode.Khmer, r) && !unicode.IsNumber(r) && !khmerExcludedSymbols[r]
+	return r == ' ' || isEnglishLetter || isKhmerNameChar
+}
+
 func ValidateFullName(fullName string) (string, error) {
 	fullName = strings.TrimSpace(fullName)
 	if fullName == "" {
@@ -30,6 +51,11 @@ func ValidateFullName(fullName string) (string, error) {
 	}
 	if len(fullName) < minFullNameLen || len(fullName) > maxFullNameLen {
 		return "", &ValidationError{Message: fmt.Sprintf("full name must be between %d and %d characters", minFullNameLen, maxFullNameLen)}
+	}
+	for _, r := range fullName {
+		if !isAllowedNameRune(r) {
+			return "", &ValidationError{Message: "full name may only contain English letters, Khmer letters, and spaces"}
+		}
 	}
 	return fullName, nil
 }
@@ -64,6 +90,11 @@ func ValidateEmail(email string) (string, error) {
 	email = strings.TrimSpace(email)
 	if email == "" || len(email) > maxEmailLen {
 		return "", &ValidationError{Message: fmt.Sprintf("email must be between 1 and %d characters", maxEmailLen)}
+	}
+	for _, r := range email {
+		if r > unicode.MaxASCII {
+			return "", &ValidationError{Message: "email may only contain English letters, numbers, and symbols"}
+		}
 	}
 	if _, err := mail.ParseAddress(email); err != nil {
 		return "", &ValidationError{Message: "invalid email address"}

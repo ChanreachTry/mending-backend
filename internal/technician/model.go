@@ -8,11 +8,13 @@ import (
 )
 
 var (
-	ErrShopNotFound       = errors.New("shop not found")
-	ErrShopNotApproved    = errors.New("shop is not approved")
-	ErrTechnicianNotFound = errors.New("technician not found")
-	ErrUsernameTaken      = errors.New("username already taken")
-	ErrEmailTaken         = errors.New("email already registered")
+	ErrShopNotFound         = errors.New("shop not found")
+	ErrShopNotApproved      = errors.New("shop is not approved")
+	ErrTechnicianNotFound   = errors.New("technician not found")
+	ErrUsernameTaken        = errors.New("username already taken")
+	ErrEmailTaken           = errors.New("email already registered")
+	ErrNoEmailOnFile        = errors.New("this technician has no email address set")
+	ErrEmailAlreadyVerified = errors.New("this technician's email is already verified")
 )
 
 // TechnicianInfo is returned in list and detail responses.
@@ -22,6 +24,7 @@ type TechnicianInfo struct {
 	FullName        string          `json:"full_name"`
 	Username        string          `json:"username"`
 	Email           string          `json:"email"`
+	IsEmailVerified bool            `json:"is_email_verified"`
 	PhoneNumber     string          `json:"phone_number,omitempty"`
 	ProfileImageURL string          `json:"profile_image_url,omitempty"`
 	IsActive        bool            `json:"is_active"`

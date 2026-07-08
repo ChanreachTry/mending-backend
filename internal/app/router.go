@@ -106,7 +106,7 @@ func (r *Router) registerRoutes(cfg *config.Config, database *db.DB) error {
 
 	shopGrp := api.Group("/shop")
 	shop.RegisterRoutes(shopGrp, database, authSvc, hub, mailer, &cfg.Server, store, r.logger, requireAuth)
-	technician.RegisterRoutes(shopGrp, database, cfg, authSvc, mailer, store, r.logger, requireAuth)
+	technician.RegisterRoutes(shopGrp, database, cfg, authSvc, mailer, store, hub, r.logger, requireAuth)
 	booking.RegisterRoutes(api, shopGrp, database, hub, mailer, &cfg.Server, store, r.logger, requireAuth)
 	task.RegisterRoutes(api, database, hub, store, r.logger, requireAuth)
 	invoice.RegisterRoutes(api, database, hub, mailer, &cfg.Server, r.logger, requireAuth)

@@ -23,8 +23,10 @@ type Repository interface {
 	GetTechnician(ctx context.Context, techID, shopID uuid.UUID) (*TechnicianInfo, error)
 	ListTechnicians(ctx context.Context, shopID uuid.UUID) ([]TechnicianInfo, error)
 	UpdateTechnician(ctx context.Context, techID, shopID uuid.UUID, input PatchTechnicianInput) error
+	UpdateTechnicianEmail(ctx context.Context, userID uuid.UUID, email string) error
 	DeleteTechnician(ctx context.Context, techID, shopID uuid.UUID) error
 	CheckEmailExists(ctx context.Context, email string, excludeUserID uuid.UUID) (bool, error)
+	CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error
 }
 
 type repository struct {
@@ -177,7 +179,7 @@ func (r *repository) GetTechnician(ctx context.Context, techID, shopID uuid.UUID
 		}
 		return nil, fmt.Errorf("get technician: %w", err)
 	}
-	info := technicianRowToInfo(row.ID, row.UserID, row.FullName, row.Username, row.Email, row.PhoneNumber, row.ProfileImageUrl, row.IsActive, row.CreatedAt)
+	info := technicianRowToInfo(row.ID, row.UserID, row.FullName, row.Username, row.Email, row.IsEmailVerified, row.PhoneNumber, row.ProfileImageUrl, row.IsActive, row.CreatedAt)
 
 	scheduleRows, err := q.ListTechnicianSchedule(ctx, techID)
 	if err != nil {
@@ -202,7 +204,7 @@ func (r *repository) ListTechnicians(ctx context.Context, shopID uuid.UUID) ([]T
 	items := make([]TechnicianInfo, len(rows))
 	idxByID := make(map[uuid.UUID]int, len(rows))
 	for i, row := range rows {
-		items[i] = technicianRowToInfo(row.ID, row.UserID, row.FullName, row.Username, row.Email, row.PhoneNumber, row.ProfileImageUrl, row.IsActive, row.CreatedAt)
+		items[i] = technicianRowToInfo(row.ID, row.UserID, row.FullName, row.Username, row.Email, row.IsEmailVerified, row.PhoneNumber, row.ProfileImageUrl, row.IsActive, row.CreatedAt)
 		items[i].IsBusy = row.IsBusy
 		items[i].Schedule = []ScheduleEntry{}
 		idxByID[row.ID] = i
@@ -312,6 +314,43 @@ func (r *repository) UpdateTechnician(ctx context.Context, techID, shopID uuid.U
 	return tx.Commit(ctx)
 }
 
+// UpdateTechnicianEmail sets a technician's email, or clears it back to SQL
+// NULL when email is "" (not an empty-string value) — mirrors the profile
+// package's own UpdateEmail: users.email has a UNIQUE constraint, and
+// Postgres only allows that for NULL, not for repeated empty strings, which
+// would break the second technician to have their email removed. Also
+// resets is_email_verified back to false, same as any other email change.
+func (r *repository) UpdateTechnicianEmail(ctx context.Context, userID uuid.UUID, email string) error {
+	var emailParam pgtype.Text
+	if email != "" {
+		emailParam = pgtype.Text{String: email, Valid: true}
+	}
+	if _, err := sqlc.New(r.pool).UpdateUserEmail(ctx, sqlc.UpdateUserEmailParams{
+		ID:    userID,
+		Email: emailParam,
+	}); err != nil {
+		return fmt.Errorf("update technician email: %w", err)
+	}
+	return nil
+}
+
+// CreateNotification persists a notification row for in-app/notifications-page
+// history, mirroring the identical helper in the booking package.
+func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error {
+	_, err := sqlc.New(r.pool).CreateNotification(ctx, sqlc.CreateNotificationParams{
+		UserID:   userID,
+		Role:     role,
+		Type:     notifType,
+		Title:    title,
+		Body:     body,
+		Metadata: metadata,
+	})
+	if err != nil {
+		return fmt.Errorf("create notification: %w", err)
+	}
+	return nil
+}
+
 func (r *repository) DeleteTechnician(ctx context.Context, techID, shopID uuid.UUID) error {
 	rowsAffected, err := sqlc.New(r.pool).DeactivateTechnician(ctx, sqlc.DeactivateTechnicianParams{ID: techID, ShopID: shopID})
 	if err != nil {
@@ -336,15 +375,16 @@ func (r *repository) CheckEmailExists(ctx context.Context, email string, exclude
 
 // -- helpers --
 
-func technicianRowToInfo(id, userID uuid.UUID, fullName, username, email string, phoneNumber, profileImageURL pgtype.Text, isActive bool, createdAt time.Time) TechnicianInfo {
+func technicianRowToInfo(id, userID uuid.UUID, fullName, username, email string, isEmailVerified bool, phoneNumber, profileImageURL pgtype.Text, isActive bool, createdAt time.Time) TechnicianInfo {
 	info := TechnicianInfo{
-		ID:        id,
-		UserID:    userID,
-		FullName:  fullName,
-		Username:  username,
-		Email:     email,
-		IsActive:  isActive,
-		CreatedAt: createdAt,
+		ID:              id,
+		UserID:          userID,
+		FullName:        fullName,
+		Username:        username,
+		Email:           email,
+		IsEmailVerified: isEmailVerified,
+		IsActive:        isActive,
+		CreatedAt:       createdAt,
 	}
 	if phoneNumber.Valid {
 		info.PhoneNumber = phoneNumber.String

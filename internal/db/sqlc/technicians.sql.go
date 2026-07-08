@@ -111,6 +111,7 @@ SELECT
   u.full_name,
   u.username,
   COALESCE(u.email, '')::text AS email,
+  u.is_email_verified,
   u.phone_number,
   u.profile_image_url,
   t.is_active,
@@ -131,6 +132,7 @@ type GetTechnicianByIDRow struct {
 	FullName        string      `json:"full_name"`
 	Username        string      `json:"username"`
 	Email           string      `json:"email"`
+	IsEmailVerified bool        `json:"is_email_verified"`
 	PhoneNumber     pgtype.Text `json:"phone_number"`
 	ProfileImageUrl pgtype.Text `json:"profile_image_url"`
 	IsActive        bool        `json:"is_active"`
@@ -146,6 +148,7 @@ func (q *Queries) GetTechnicianByID(ctx context.Context, arg GetTechnicianByIDPa
 		&i.FullName,
 		&i.Username,
 		&i.Email,
+		&i.IsEmailVerified,
 		&i.PhoneNumber,
 		&i.ProfileImageUrl,
 		&i.IsActive,
@@ -298,6 +301,7 @@ SELECT
   u.full_name,
   u.username,
   COALESCE(u.email, '')::text AS email,
+  u.is_email_verified,
   u.phone_number,
   u.profile_image_url,
   t.is_active,
@@ -322,6 +326,7 @@ type ListShopTechniciansRow struct {
 	FullName        string      `json:"full_name"`
 	Username        string      `json:"username"`
 	Email           string      `json:"email"`
+	IsEmailVerified bool        `json:"is_email_verified"`
 	PhoneNumber     pgtype.Text `json:"phone_number"`
 	ProfileImageUrl pgtype.Text `json:"profile_image_url"`
 	IsActive        bool        `json:"is_active"`
@@ -344,6 +349,7 @@ func (q *Queries) ListShopTechnicians(ctx context.Context, shopID uuid.UUID) ([]
 			&i.FullName,
 			&i.Username,
 			&i.Email,
+			&i.IsEmailVerified,
 			&i.PhoneNumber,
 			&i.ProfileImageUrl,
 			&i.IsActive,

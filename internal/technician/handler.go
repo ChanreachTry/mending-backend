@@ -251,6 +251,37 @@ func (h *Handler) updateTechnician(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"technician": info})
 }
 
+func (h *Handler) resendTechnicianEmailVerification(c *gin.Context) {
+	claims := mustClaims(c)
+
+	techID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid technician id"})
+		return
+	}
+
+	if err := h.svc.ResendEmailVerification(c.Request.Context(), claims.UserID, techID); err != nil {
+		switch {
+		case errors.Is(err, ErrShopNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "no shop found"})
+		case errors.Is(err, ErrShopNotApproved):
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		case errors.Is(err, ErrTechnicianNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "technician not found"})
+		case errors.Is(err, ErrNoEmailOnFile):
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		case errors.Is(err, ErrEmailAlreadyVerified):
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		default:
+			h.logger.Error("resend technician email verification failed", zap.Error(err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to send verification email"})
+		}
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "verification email sent"})
+}
+
 func (h *Handler) deleteTechnician(c *gin.Context) {
 	claims := mustClaims(c)
 

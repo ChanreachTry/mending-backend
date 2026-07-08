@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 )
@@ -43,6 +44,11 @@ func ValidateShopName(name string) (string, error) {
 	}
 	if len(name) < minShopNameLen || len(name) > maxShopNameLen {
 		return "", &ValidationError{Message: fmt.Sprintf("shop name must be between %d and %d characters", minShopNameLen, maxShopNameLen)}
+	}
+	for _, r := range name {
+		if !isAllowedNameRune(r) {
+			return "", &ValidationError{Message: "shop name may only contain English letters, Khmer letters, and spaces"}
+		}
 	}
 	return name, nil
 }
@@ -123,6 +129,9 @@ func ValidateContactValue(contactType, value string) (string, error) {
 		if value == "" || len(value) > 2048 {
 			return "", &ValidationError{Message: "link must be between 1 and 2048 characters"}
 		}
+		if err := validateASCIIOnly(value); err != nil {
+			return "", err
+		}
 		parsed, err := url.ParseRequestURI(value)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			return "", &ValidationError{Message: "link must be a valid http(s) URL"}
@@ -131,6 +140,17 @@ func ValidateContactValue(contactType, value string) (string, error) {
 	default:
 		return "", &ValidationError{Message: fmt.Sprintf("invalid contact type %q: must be phone, email, or link", contactType)}
 	}
+}
+
+// validateASCIIOnly rejects Khmer or other non-ASCII characters in an email
+// or link value — only English letters, digits, and symbols are allowed.
+func validateASCIIOnly(value string) error {
+	for _, r := range value {
+		if r > unicode.MaxASCII {
+			return &ValidationError{Message: "email or link may only contain English letters, numbers, and symbols"}
+		}
+	}
+	return nil
 }
 
 func ValidateContacts(contacts []ContactInput) error {

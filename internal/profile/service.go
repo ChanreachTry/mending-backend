@@ -40,6 +40,7 @@ type Service interface {
 	GetProfile(ctx context.Context, userID uuid.UUID) (*Profile, error)
 	UpdateProfile(ctx context.Context, input UpdateProfileInput) (*Profile, error)
 	RequestEmailChange(ctx context.Context, input ChangeEmailInput) error
+	RemoveEmail(ctx context.Context, userID uuid.UUID) (*Profile, error)
 	ResendEmailVerification(ctx context.Context, userID uuid.UUID) error
 	VerifyEmail(ctx context.Context, token string) error
 	ChangePassword(ctx context.Context, input ChangePasswordInput) error
@@ -127,6 +128,26 @@ func (s *service) RequestEmailChange(ctx context.Context, input ChangeEmailInput
 
 	s.sendEmailVerificationLink(input.UserID, current.FullName, input.NewEmail)
 	return nil
+}
+
+// RemoveEmail clears the account's email (e.g. a technician who no longer
+// wants to receive email notifications). UpdateEmail resets
+// is_email_verified back to false in the same statement, same as a normal
+// email change.
+func (s *service) RemoveEmail(ctx context.Context, userID uuid.UUID) (*Profile, error) {
+	current, err := s.repo.GetUserByID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("get user: %w", err)
+	}
+	if current.Email == "" {
+		return nil, ErrNoEmailOnFile
+	}
+
+	p, err := s.repo.UpdateEmail(ctx, userID, "")
+	if err != nil {
+		return nil, fmt.Errorf("remove email: %w", err)
+	}
+	return p, nil
 }
 
 func (s *service) ResendEmailVerification(ctx context.Context, userID uuid.UUID) error {

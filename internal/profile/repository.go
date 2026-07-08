@@ -71,10 +71,21 @@ func (r *repository) UpdateProfile(ctx context.Context, arg sqlc.UpdateUserProfi
 	return profileFromDB(u), nil
 }
 
+// UpdateEmail sets the account's email, or clears it back to SQL NULL when
+// email is "" (not an empty-string value) — the users.email column has a
+// UNIQUE constraint, and Postgres only allows that for NULL, not for
+// repeated empty strings, which would break the second technician to
+// remove their email.
 func (r *repository) UpdateEmail(ctx context.Context, userID uuid.UUID, email string) (*Profile, error) {
+	var emailParam pgtype.Text
+	if email == "" {
+		emailParam = pgtype.Text{Valid: false}
+	} else {
+		emailParam = pgtype.Text{String: email, Valid: true}
+	}
 	u, err := r.queries.UpdateUserEmail(ctx, sqlc.UpdateUserEmailParams{
 		ID:    userID,
-		Email: pgtype.Text{String: email, Valid: true},
+		Email: emailParam,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("update user email: %w", err)

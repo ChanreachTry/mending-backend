@@ -13,6 +13,7 @@ import (
 	"github.com/ChanreachTry/mending-backend/internal/auth"
 	"github.com/ChanreachTry/mending-backend/internal/config"
 	"github.com/ChanreachTry/mending-backend/internal/email"
+	"github.com/ChanreachTry/mending-backend/internal/notification"
 	"github.com/ChanreachTry/mending-backend/internal/storage"
 	"github.com/ChanreachTry/mending-backend/internal/validation"
 )
@@ -30,6 +31,7 @@ type Service interface {
 	ListTechnicians(ctx context.Context, ownerID uuid.UUID) ([]TechnicianInfo, error)
 	GetTechnician(ctx context.Context, ownerID, techID uuid.UUID) (*TechnicianInfo, error)
 	UpdateTechnician(ctx context.Context, ownerID, techID uuid.UUID, input PatchTechnicianInput) error
+	ResendEmailVerification(ctx context.Context, ownerID, techID uuid.UUID) error
 	DeleteTechnician(ctx context.Context, ownerID, techID uuid.UUID) error
 }
 
@@ -40,6 +42,7 @@ type service struct {
 	auth    *config.AuthConfig
 	srv     *config.ServerConfig
 	store   storage.Storage
+	hub     *notification.Hub
 	logger  *zap.Logger
 }
 
@@ -50,9 +53,21 @@ func NewService(
 	authCfg *config.AuthConfig,
 	srv *config.ServerConfig,
 	store storage.Storage,
+	hub *notification.Hub,
 	logger *zap.Logger,
 ) Service {
-	return &service{repo: repo, authSvc: authSvc, mailer: mailer, auth: authCfg, srv: srv, store: store, logger: logger}
+	return &service{repo: repo, authSvc: authSvc, mailer: mailer, auth: authCfg, srv: srv, store: store, hub: hub, logger: logger}
+}
+
+func (s *service) notify(userID uuid.UUID, event notification.Event) {
+	if err := s.repo.CreateNotification(context.Background(), userID, event.Role, event.Type, event.Title, event.Body, event.Metadata); err != nil {
+		s.logger.Error("failed to persist notification",
+			zap.String("user_id", userID.String()),
+			zap.String("type", event.Type),
+			zap.Error(err),
+		)
+	}
+	go s.hub.Publish(userID, event)
 }
 
 func (s *service) resolveApprovedShop(ctx context.Context, ownerID uuid.UUID) (uuid.UUID, error) {
@@ -145,19 +160,27 @@ func (s *service) UpdateTechnician(ctx context.Context, ownerID, techID uuid.UUI
 		}
 	}
 
-	var pendingEmail string
+	// emailChange is nil when no email change was requested, non-nil
+	// (including a pointer to "") when the owner set, changed, or cleared
+	// it. This is handled via a dedicated UpdateTechnicianEmail call below,
+	// not through the generic PatchTechnicianUser/COALESCE patch — COALESCE
+	// can only mean "leave unchanged" for a NULL param, so it can never
+	// express "clear this field to empty" the way an explicit call can.
+	var emailChange *string
 	if input.Email != nil {
 		if *input.Email == techInfo.Email {
 			input.Email = nil
 		} else {
-			taken, err := s.repo.CheckEmailExists(ctx, *input.Email, techInfo.UserID)
-			if err != nil {
-				return err
+			if *input.Email != "" {
+				taken, err := s.repo.CheckEmailExists(ctx, *input.Email, techInfo.UserID)
+				if err != nil {
+					return err
+				}
+				if taken {
+					return ErrEmailTaken
+				}
 			}
-			if taken {
-				return ErrEmailTaken
-			}
-			pendingEmail = *input.Email
+			emailChange = input.Email
 			input.Email = nil
 		}
 	}
@@ -184,9 +207,49 @@ func (s *service) UpdateTechnician(ctx context.Context, ownerID, techID uuid.UUI
 		}
 	}
 
-	if pendingEmail != "" {
-		s.sendEmailVerification(techInfo.UserID, techInfo.FullName, pendingEmail)
+	if emailChange != nil {
+		if err := s.repo.UpdateTechnicianEmail(ctx, techInfo.UserID, *emailChange); err != nil {
+			return fmt.Errorf("update technician email: %w", err)
+		}
+		if *emailChange != "" {
+			s.sendEmailVerification(techInfo.UserID, techInfo.FullName, *emailChange)
+			s.notify(techInfo.UserID, notification.Event{
+				Role:  "technician",
+				Type:  "email_updated",
+				Title: "Email Updated",
+				Body:  "Your shop owner updated the email address on your account. Check your inbox to verify it.",
+			})
+		} else {
+			s.notify(techInfo.UserID, notification.Event{
+				Role:  "technician",
+				Type:  "email_removed",
+				Title: "Email Removed",
+				Body:  "Your shop owner removed the email address from your account. You will no longer receive email notifications.",
+			})
+		}
 	}
+	return nil
+}
+
+// ResendEmailVerification lets a shop owner re-send the verification link
+// for one of their technician's email addresses.
+func (s *service) ResendEmailVerification(ctx context.Context, ownerID, techID uuid.UUID) error {
+	shopID, err := s.resolveApprovedShop(ctx, ownerID)
+	if err != nil {
+		return err
+	}
+	techInfo, err := s.repo.GetTechnician(ctx, techID, shopID)
+	if err != nil {
+		return err
+	}
+	if techInfo.Email == "" {
+		return ErrNoEmailOnFile
+	}
+	if techInfo.IsEmailVerified {
+		return ErrEmailAlreadyVerified
+	}
+
+	s.sendEmailVerification(techInfo.UserID, techInfo.FullName, techInfo.Email)
 	return nil
 }
 
