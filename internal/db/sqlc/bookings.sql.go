@@ -47,7 +47,7 @@ SELECT EXISTS(
     WHERE customer_id = $1
       AND shop_id = $2
       AND scheduled_time = $3
-      AND status NOT IN ('rejected', 'cancelled')
+      AND status NOT IN ('rejected', 'cancelled', 'completed')
 ) AS duplicate
 `
 
@@ -1466,6 +1466,7 @@ SELECT b.id, b.code, b.shop_id, s.name AS shop_name,
        COALESCE(u.profile_image_url, '') AS customer_profile_image_url,
        b.type::text, b.status::text,
        b.scheduled_time, b.total_estimated_duration, b.created_at, b.updated_at,
+       b.phone_number,
        ARRAY(
            SELECT bs.service_name
            FROM booking_services bs
@@ -1559,6 +1560,7 @@ type ListShopBookingsRow struct {
 	TotalEstimatedDuration  int32     `json:"total_estimated_duration"`
 	CreatedAt               time.Time `json:"created_at"`
 	UpdatedAt               time.Time `json:"updated_at"`
+	PhoneNumber             string    `json:"phone_number"`
 	ServiceNames            []string  `json:"service_names"`
 	AddressLine             string    `json:"address_line"`
 	ShopAddressLine         string    `json:"shop_address_line"`
@@ -1600,6 +1602,7 @@ func (q *Queries) ListShopBookings(ctx context.Context, arg ListShopBookingsPara
 			&i.TotalEstimatedDuration,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.PhoneNumber,
 			&i.ServiceNames,
 			&i.AddressLine,
 			&i.ShopAddressLine,
@@ -1630,7 +1633,7 @@ JOIN bookings b ON b.id = ba.booking_id
 JOIN technicians t ON t.id = ba.technician_id
 WHERE t.shop_id = $1
   AND b.id != $2
-  AND b.status IN ('assigned', 'on_the_way', 'arrived', 'checking', 'repairing')
+  AND b.status IN ('confirmed', 'assigned', 'on_the_way', 'arrived', 'checking', 'repairing')
   AND b.scheduled_time < $3
   AND b.scheduled_time + (b.total_estimated_duration * INTERVAL '1 minute') > $4
 `

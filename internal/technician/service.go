@@ -218,7 +218,7 @@ func (s *service) sendEmailVerification(userID uuid.UUID, fullName, emailAddr st
 	}
 
 	go func() {
-		if err := s.mailer.Send([]string{emailAddr}, "Verify your email address", html); err != nil {
+		if err := s.mailer.SendThreaded([]string{emailAddr}, "Verify your email address", html, "email-verify-"+userID.String()); err != nil {
 			s.logger.Error("failed to send email verification",
 				zap.String("user_id", userID.String()),
 				zap.Error(err),

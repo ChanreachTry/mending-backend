@@ -127,7 +127,7 @@ func (s *service) sendOwnerEmail(data *ReviewNotifyData, approved bool, reason s
 		return
 	}
 
-	if err := s.mailer.Send([]string{data.OwnerEmail}, subject, html); err != nil {
+	if err := s.mailer.SendThreaded([]string{data.OwnerEmail}, subject, html, "registration-"+data.RegistrationID.String()); err != nil {
 		s.logger.Error("failed to send owner review email",
 			zap.String("owner_id", data.OwnerID.String()),
 			zap.Error(err),

@@ -94,6 +94,7 @@ type BookingInfo struct {
 	TechnicianName          string        `json:"technician_name,omitempty"`
 	TechnicianNames         []string      `json:"technician_names,omitempty"`
 	ActualDurationMinutes   *int          `json:"actual_duration_minutes,omitempty"`
+	PhoneNumber             string        `json:"phone_number,omitempty"`
 	CreatedAt               time.Time     `json:"created_at"`
 	UpdatedAt               time.Time     `json:"updated_at"`
 }
@@ -214,9 +215,10 @@ type BookingRepairReport struct {
 }
 
 type emailInvoiceItem struct {
-	Name      string
-	Quantity  int
-	UnitPrice string
+	Name        string
+	Quantity    int
+	UnitPrice   string
+	IsCancelled bool
 }
 
 type emailInvoice struct {

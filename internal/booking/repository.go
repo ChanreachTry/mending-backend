@@ -50,6 +50,7 @@ type Repository interface {
 	GetShopRepairReport(ctx context.Context, bookingID, shopID uuid.UUID) (*BookingRepairReport, error)
 	GetInvoiceForEmail(ctx context.Context, bookingID uuid.UUID) (*emailInvoice, error)
 	GetAssignedTechnicianUserIDs(ctx context.Context, bookingID uuid.UUID) ([]uuid.UUID, error)
+	GetVerifiedTechnicianEmails(ctx context.Context, technicianUserIDs []uuid.UUID) ([]string, error)
 }
 
 type shopService struct {
@@ -254,8 +255,8 @@ func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, da
 		for _, ts := range schedules {
 			startMin := int(ts.StartTime.Microseconds / 1_000_000 / 60)
 			endMin := int(ts.EndTime.Microseconds / 1_000_000 / 60)
-			if slotMin < startMin || slotMin > endMin {
-				continue // slot start is outside technician's scheduled hours
+			if slotMin < startMin || slotMin+durationMins > endMin {
+				continue // slot doesn't fully fit inside technician's scheduled hours
 			}
 			busy := false
 			for _, bw := range busyByTech[ts.TechnicianID] {
@@ -867,6 +868,7 @@ func (r *repository) ListShopBookings(ctx context.Context, shopID uuid.UUID, f B
 			EstimatedMaxTotal:       row.EstimatedMaxTotal,
 			TechnicianName:          row.TechnicianName,
 			TechnicianNames:         row.TechnicianNames,
+			PhoneNumber:             row.PhoneNumber,
 			CreatedAt:               row.CreatedAt,
 			UpdatedAt:               row.UpdatedAt,
 		}
@@ -1802,9 +1804,12 @@ func (r *repository) GetInvoiceForEmail(ctx context.Context, bookingID uuid.UUID
 		return nil, fmt.Errorf("get invoice for email: %w", err)
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT name, quantity, unit_price::text
-		FROM invoice_items WHERE invoice_id = $1
-		ORDER BY sort_order, created_at
+		SELECT ii.name, ii.quantity, ii.unit_price::text,
+		       COALESCE(bs.status = 'cancelled', false) AS is_cancelled
+		FROM invoice_items ii
+		LEFT JOIN booking_services bs ON bs.id = ii.booking_service_id
+		WHERE ii.invoice_id = $1
+		ORDER BY ii.sort_order, ii.created_at
 	`, invoiceID)
 	if err != nil {
 		return nil, fmt.Errorf("get invoice items for email: %w", err)
@@ -1812,7 +1817,7 @@ func (r *repository) GetInvoiceForEmail(ctx context.Context, bookingID uuid.UUID
 	defer rows.Close()
 	for rows.Next() {
 		var it emailInvoiceItem
-		if err := rows.Scan(&it.Name, &it.Quantity, &it.UnitPrice); err != nil {
+		if err := rows.Scan(&it.Name, &it.Quantity, &it.UnitPrice, &it.IsCancelled); err != nil {
 			return nil, fmt.Errorf("scan invoice item: %w", err)
 		}
 		inv.Items = append(inv.Items, it)
@@ -1840,4 +1845,31 @@ func (r *repository) GetAssignedTechnicianUserIDs(ctx context.Context, bookingID
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// GetVerifiedTechnicianEmails returns the email addresses of whichever users
+// in technicianUserIDs have a non-empty, verified email on file — technician
+// notification emails are opt-in-by-verification, unlike customer/owner
+// emails which are always sent to whatever address is on the account.
+func (r *repository) GetVerifiedTechnicianEmails(ctx context.Context, technicianUserIDs []uuid.UUID) ([]string, error) {
+	if len(technicianUserIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT email FROM users
+		WHERE id = ANY($1) AND email IS NOT NULL AND email <> '' AND is_email_verified = true
+	`, technicianUserIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get verified technician emails: %w", err)
+	}
+	defer rows.Close()
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return nil, fmt.Errorf("scan technician email: %w", err)
+		}
+		emails = append(emails, email)
+	}
+	return emails, rows.Err()
 }

@@ -23,6 +23,7 @@ type Repository interface {
 	FinalizeInvoice(ctx context.Context, bookingID uuid.UUID) (*Invoice, error)
 	GetNotifyParties(ctx context.Context, bookingID uuid.UUID) (NotifyParties, error)
 	GetUserNameAndEmail(ctx context.Context, userID uuid.UUID) (email, fullName string, err error)
+	GetVerifiedTechnicianEmails(ctx context.Context, technicianUserIDs []uuid.UUID) ([]string, error)
 	CreateNotification(ctx context.Context, userID uuid.UUID, role, notifType, title, body string, metadata []byte) error
 }
 
@@ -586,6 +587,33 @@ func (r *repository) GetUserNameAndEmail(ctx context.Context, userID uuid.UUID) 
 		return "", "", fmt.Errorf("get user: %w", err)
 	}
 	return user.Email.String, user.FullName, nil
+}
+
+// GetVerifiedTechnicianEmails returns the email addresses of whichever users
+// in technicianUserIDs have a non-empty, verified email on file — technician
+// notification emails are opt-in-by-verification, unlike customer emails
+// which are always sent to whatever address is on the account.
+func (r *repository) GetVerifiedTechnicianEmails(ctx context.Context, technicianUserIDs []uuid.UUID) ([]string, error) {
+	if len(technicianUserIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT email FROM users
+		WHERE id = ANY($1) AND email IS NOT NULL AND email <> '' AND is_email_verified = true
+	`, technicianUserIDs)
+	if err != nil {
+		return nil, fmt.Errorf("get verified technician emails: %w", err)
+	}
+	defer rows.Close()
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return nil, fmt.Errorf("scan technician email: %w", err)
+		}
+		emails = append(emails, email)
+	}
+	return emails, rows.Err()
 }
 
 // CreateNotification persists a notification row for the notifications page

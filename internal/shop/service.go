@@ -764,7 +764,7 @@ func (s *service) sendAdminEmails(admins []AdminUser, shopName, registrationID s
 		return
 	}
 
-	if err := s.mailer.Send(to, subject, html); err != nil {
+	if err := s.mailer.SendThreaded(to, subject, html, "registration-"+registrationID); err != nil {
 		s.logger.Error("failed to send admin notification email", zap.Error(err))
 	}
 }

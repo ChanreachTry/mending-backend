@@ -4,13 +4,23 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>{{.Title}}</title>
+<style>
+  @media screen and (max-width: 620px) {
+    .mending-shell { width: 100% !important; border-radius: 0 !important; }
+    .mending-hero-pad { padding: 24px 0 28px 20px !important; }
+    .mending-hero-title { font-size: 22px !important; }
+    .mending-watermark { display: none !important; }
+    .mending-body-pad { padding: 24px 20px 8px 20px !important; }
+    .mending-footer-pad { padding: 24px 20px 0 20px !important; }
+  }
+</style>
 </head>
 <body style="margin:0; padding:0; background-color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
 
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f1f5f9; padding:32px 0;">
   <tr>
     <td align="center">
-      <table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:600px; max-width:600px; background-color:#ffffff; border-radius:24px; overflow:hidden; box-shadow:0 10px 40px rgba(15,23,42,0.12);">
+      <table role="presentation" width="600" class="mending-shell" cellpadding="0" cellspacing="0" style="width:100%; max-width:600px; background-color:#ffffff; border-radius:24px; overflow:hidden; box-shadow:0 10px 40px rgba(15,23,42,0.12);">
 
         <!-- Header / Hero -->
         <tr>
@@ -18,7 +28,7 @@
             <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
               <tr>
                 <!-- Left: logo + headline -->
-                <td style="vertical-align:top; padding:32px 0 40px 36px;">
+                <td class="mending-hero-pad" style="vertical-align:top; padding:32px 0 40px 36px;">
 
                   <!-- Logo + wordmark -->
                   <table role="presentation" cellpadding="0" cellspacing="0">
@@ -35,7 +45,7 @@
 
                   <!-- Headline -->
                   <div style="margin-top:28px;">
-                    <h1 style="margin:0; color:#ffffff; font-size:26px; line-height:1.3; font-weight:700; letter-spacing:-0.01em;">
+                    <h1 class="mending-hero-title" style="margin:0; color:#ffffff; font-size:26px; line-height:1.3; font-weight:700; letter-spacing:-0.01em;">
                       {{.Title}}
                     </h1>
                     {{if .Subtitle}}
@@ -47,7 +57,7 @@
                 </td>
 
                 <!-- Right: Monument watermark pinned to bottom -->
-                <td style="vertical-align:bottom; width:136px; padding:0 16px 0 0;">
+                <td class="mending-watermark" style="vertical-align:bottom; width:136px; padding:0 16px 0 0;">
                   <img src="{{.AssetBaseURL}}/Monument.png" alt="" width="120"
                        style="display:block; width:120px; opacity:0.25;" />
                 </td>
@@ -58,7 +68,7 @@
 
         <!-- Body -->
         <tr>
-          <td style="padding:36px 36px 8px 36px;">
+          <td class="mending-body-pad" style="padding:36px 36px 8px 36px;">
             {{.Body}}
 
             {{if .CTAURL}}
@@ -94,7 +104,7 @@
 
         <!-- Footer -->
         <tr>
-          <td style="padding:28px 36px 0 36px;">
+          <td class="mending-footer-pad" style="padding:28px 36px 0 36px;">
             <hr style="border:none; border-top:1px solid #e2e8f0; margin:0 0 20px 0;" />
             <p style="margin:0 0 6px 0; color:#798697; font-size:12px; line-height:1.6;">
               This is an automated message, please don't reply directly to this email.<br />

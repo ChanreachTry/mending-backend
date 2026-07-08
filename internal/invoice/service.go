@@ -186,6 +186,7 @@ func (s *service) FinalizeInvoice(ctx context.Context, userID, bookingID uuid.UU
 	}
 
 	go s.sendInvoiceFinalizedEmail(parties, inv)
+	go s.sendTechnicianInvoiceFinalizedEmail(parties, inv)
 
 	return inv, nil
 }
@@ -209,30 +210,42 @@ func (s *service) sendInvoiceFinalizedEmail(parties NotifyParties, inv *Invoice)
 	itemRows := ""
 	for _, item := range inv.Items {
 		unitPrice, _ := strconv.ParseFloat(item.UnitPrice, 64)
-		subtotal := unitPrice * float64(item.Quantity)
+		isUnpriced := unitPrice < 0
+
+		priceLabel := fmt.Sprintf("$%.2f", unitPrice)
+		subtotalLabel := fmt.Sprintf("$%.2f", unitPrice*float64(item.Quantity))
+		if isUnpriced {
+			priceLabel = "Owner to price"
+			subtotalLabel = "Owner to price"
+		}
+
+		if item.IsCancelled {
+			itemRows += fmt.Sprintf(`
+      <tr>
+        <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; vertical-align:top;">
+          <span style="display:block; color:#94a3b8; font-size:14px; font-weight:600; text-decoration:line-through;">%s</span>
+          <span style="display:block; color:#64748b; font-size:12px; margin-top:2px;">Qty %d &times; %s</span>
+        </td>
+        <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; color:#f43f5e; font-size:14px; font-weight:600; text-align:right; vertical-align:top;">Cancelled</td>
+      </tr>`,
+				template.HTMLEscapeString(item.Name), item.Quantity, priceLabel)
+			continue
+		}
+
 		itemRows += fmt.Sprintf(`
       <tr>
         <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; vertical-align:top;">
           <span style="display:block; color:#0f172a; font-size:14px; font-weight:600;">%s</span>
-          <span style="display:block; color:#64748b; font-size:12px; margin-top:2px;">Qty %d &times; $%.2f</span>
+          <span style="display:block; color:#64748b; font-size:12px; margin-top:2px;">Qty %d &times; %s</span>
         </td>
-        <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; color:#0f172a; font-size:14px; font-weight:600; text-align:right; vertical-align:top;">$%.2f</td>
+        <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; color:#0f172a; font-size:14px; font-weight:600; text-align:right; vertical-align:top;">%s</td>
       </tr>`,
-			template.HTMLEscapeString(item.Name), item.Quantity, unitPrice, subtotal)
+			template.HTMLEscapeString(item.Name), item.Quantity, priceLabel, subtotalLabel)
 	}
 
 	subtotalVal, _ := strconv.ParseFloat(inv.Subtotal, 64)
 	discountVal, _ := strconv.ParseFloat(inv.Discount, 64)
 	totalVal, _ := strconv.ParseFloat(inv.Total, 64)
-
-	discountRow := ""
-	if discountVal > 0 {
-		discountRow = fmt.Sprintf(`
-      <tr>
-        <td style="padding:4px 0; color:#64748b; font-size:13px;">Discount</td>
-        <td style="padding:4px 0; color:#16a34a; font-size:13px; font-weight:600; text-align:right;">-$%.2f</td>
-      </tr>`, discountVal)
-	}
 
 	body := template.HTML(fmt.Sprintf(`
 <p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello %s,</p>
@@ -240,13 +253,27 @@ func (s *service) sendInvoiceFinalizedEmail(parties NotifyParties, inv *Invoice)
   The invoice for your booking <strong>%s</strong> at <strong>%s</strong> has been finalized.
 </p>
 
-<p style="margin:0 0 4px 0; color:#0f172a; font-size:14px; font-weight:700;">Invoice %s</p>
+<table role="presentation" width="100%%" cellpadding="0" cellspacing="0" style="background-color:#f8fafc; border-radius:14px; margin-bottom:24px;">
+  <tr><td style="padding:18px 20px;">
+    <table role="presentation" width="100%%" cellpadding="0" cellspacing="0">
+      <tr><td style="padding:4px 0; color:#64748b; font-size:13px;">Booking Code</td><td style="padding:4px 0; color:#0f172a; font-size:13px; font-weight:600; text-align:right;">%s</td></tr>
+      <tr><td style="padding:4px 0; color:#64748b; font-size:13px;">Shop</td><td style="padding:4px 0; color:#0f172a; font-size:13px; font-weight:600; text-align:right;">%s</td></tr>
+      <tr><td style="padding:4px 0; color:#64748b; font-size:13px;">Invoice</td><td style="padding:4px 0; color:#0f172a; font-size:13px; font-weight:600; text-align:right;">%s</td></tr>
+    </table>
+  </td></tr>
+</table>
+
+<p style="margin:0 0 8px 0; color:#64748b; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.08em;">Invoice Items</p>
 <table role="presentation" width="100%%" cellpadding="0" cellspacing="0">
   %s
   <tr>
     <td style="padding:10px 0 4px 0; color:#64748b; font-size:13px;">Subtotal</td>
     <td style="padding:10px 0 4px 0; color:#0f172a; font-size:13px; font-weight:600; text-align:right;">$%.2f</td>
-  </tr>%s
+  </tr>
+  <tr>
+    <td style="padding:4px 0; color:#059669; font-size:13px;">Discount</td>
+    <td style="padding:4px 0; color:#059669; font-size:13px; font-weight:600; text-align:right;">-$%.2f</td>
+  </tr>
   <tr>
     <td style="padding:8px 0 0 0; border-top:2px solid #0f172a; color:#0f172a; font-size:14px; font-weight:700;">Total</td>
     <td style="padding:8px 0 0 0; border-top:2px solid #0f172a; color:#0f172a; font-size:15px; font-weight:700; text-align:right;">$%.2f</td>
@@ -255,8 +282,10 @@ func (s *service) sendInvoiceFinalizedEmail(parties NotifyParties, inv *Invoice)
 		template.HTMLEscapeString(customerName),
 		template.HTMLEscapeString(parties.Code),
 		template.HTMLEscapeString(parties.ShopName),
+		template.HTMLEscapeString(parties.Code),
+		template.HTMLEscapeString(parties.ShopName),
 		template.HTMLEscapeString(inv.Code),
-		itemRows, subtotalVal, discountRow, totalVal,
+		itemRows, subtotalVal, discountVal, totalVal,
 	))
 
 	html, err := email.Render(email.TemplateData{
@@ -273,10 +302,59 @@ func (s *service) sendInvoiceFinalizedEmail(parties NotifyParties, inv *Invoice)
 		return
 	}
 
-	if err := s.mailer.Send([]string{customerEmail}, fmt.Sprintf("Invoice Finalized – %s", parties.Code), html); err != nil {
+	if err := s.mailer.SendThreaded([]string{customerEmail}, fmt.Sprintf("Invoice Finalized: %s", parties.Code), html, "booking-"+inv.BookingID.String()); err != nil {
 		s.logger.Error("failed to send invoice finalized email",
 			zap.String("booking_id", inv.BookingID.String()),
 			zap.String("customer_email", customerEmail),
+			zap.Error(err),
+		)
+	}
+}
+
+// sendTechnicianInvoiceFinalizedEmail tells every assigned technician with a
+// verified email that the price is locked in and repair work can start —
+// technicians without a verified email are silently skipped.
+func (s *service) sendTechnicianInvoiceFinalizedEmail(parties NotifyParties, inv *Invoice) {
+	if len(parties.TechnicianUserIDs) == 0 {
+		return
+	}
+	emails, err := s.repo.GetVerifiedTechnicianEmails(context.Background(), parties.TechnicianUserIDs)
+	if err != nil {
+		s.logger.Error("failed to fetch verified technician emails for invoice finalized notification",
+			zap.String("booking_id", inv.BookingID.String()),
+			zap.Error(err),
+		)
+		return
+	}
+	if len(emails) == 0 {
+		return
+	}
+
+	body := template.HTML(fmt.Sprintf(`
+<p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello,</p>
+<p style="margin:0 0 20px 0; color:#334155; font-size:15px; line-height:1.6;">
+  The invoice for booking <strong>%s</strong> at <strong>%s</strong> has been finalized. You can now begin repair work.
+</p>`,
+		template.HTMLEscapeString(parties.Code),
+		template.HTMLEscapeString(parties.ShopName),
+	))
+
+	html, err := email.Render(email.TemplateData{
+		Title:        "Invoice Finalized",
+		Subtitle:     fmt.Sprintf("Booking %s at %s", parties.Code, parties.ShopName),
+		Body:         body,
+		CTALabel:     "View Task",
+		CTAURL:       fmt.Sprintf("%s/technician/tasks/%s", s.srv.FrontendURL, inv.BookingID),
+		AssetBaseURL: s.srv.FrontendURL,
+	})
+	if err != nil {
+		s.logger.Error("failed to render technician invoice finalized email", zap.Error(err))
+		return
+	}
+
+	if err := s.mailer.SendThreaded(emails, fmt.Sprintf("Invoice Finalized: %s", parties.Code), html, "booking-"+inv.BookingID.String()); err != nil {
+		s.logger.Error("failed to send technician invoice finalized email",
+			zap.String("booking_id", inv.BookingID.String()),
 			zap.Error(err),
 		)
 	}

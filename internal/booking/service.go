@@ -314,7 +314,7 @@ func (s *service) sendBookingCreatedEmail(detail *BookingDetail, shopID uuid.UUI
   </td></tr>
 </table>
 
-<p style="margin:0 0 4px 0; color:#0f172a; font-size:14px; font-weight:700;">Services Requested</p>
+<p style="margin:0 0 8px 0; color:#64748b; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.08em;">Services Requested</p>
 <table role="presentation" width="100%%" cellpadding="0" cellspacing="0">
   %s
   <tr>
@@ -332,7 +332,7 @@ func (s *service) sendBookingCreatedEmail(detail *BookingDetail, shopID uuid.UUI
 		formatBookingEstimatedTotal(detail.Services),
 	))
 
-	infoNote := template.HTML("This booking is currently <strong>pending</strong>. Confirm or reject it from your dashboard — the customer is waiting to hear back.")
+	infoNote := template.HTML("This booking is currently <strong>pending</strong>. Confirm or reject it from your dashboard. The customer is waiting to hear back.")
 	bookingURL := fmt.Sprintf("%s/shop-owner/bookings/%s", s.srv.FrontendURL, detail.ID)
 
 	html, err := email.Render(email.TemplateData{
@@ -349,13 +349,21 @@ func (s *service) sendBookingCreatedEmail(detail *BookingDetail, shopID uuid.UUI
 		return
 	}
 
-	if err := s.mailer.Send([]string{ownerEmail}, fmt.Sprintf("New Booking Request – %s", detail.Code), html); err != nil {
+	if err := s.mailer.SendThreaded([]string{ownerEmail}, fmt.Sprintf("New Booking Request: %s", detail.Code), html, bookingThreadKey(detail.ID)); err != nil {
 		s.logger.Error("failed to send booking created email",
 			zap.String("booking_id", detail.ID.String()),
 			zap.String("owner_email", ownerEmail),
 			zap.Error(err),
 		)
 	}
+}
+
+// bookingThreadKey returns the shared email thread key for every
+// notification about one booking (new request, confirmed, technician
+// updates, invoice finalized, completed, etc.), so mail clients group them
+// into a single conversation regardless of which service sends them.
+func bookingThreadKey(bookingID uuid.UUID) string {
+	return "booking-" + bookingID.String()
 }
 
 // sendBookingActionEmail fetches recipientUserID's email and renders+sends
@@ -386,7 +394,7 @@ func (s *service) sendBookingActionEmail(bookingID, recipientUserID uuid.UUID, s
 		return
 	}
 
-	if err := s.mailer.Send([]string{recipientEmail}, subject, html); err != nil {
+	if err := s.mailer.SendThreaded([]string{recipientEmail}, subject, html, bookingThreadKey(bookingID)); err != nil {
 		s.logger.Error("failed to send booking notification email",
 			zap.String("booking_id", bookingID.String()),
 			zap.String("recipient_email", recipientEmail),
@@ -399,6 +407,149 @@ func formatBookingScheduledTime(t time.Time) string {
 	return t.In(time.FixedZone("ICT", 7*60*60)).Format("02 Jan 2006, 3:04 PM (UTC+7)")
 }
 
+func technicianTasksURL(base string) string {
+	return base + "/technician/tasks"
+}
+
+func technicianTaskURL(base string, bookingID uuid.UUID) string {
+	return fmt.Sprintf("%s/technician/tasks/%s", base, bookingID)
+}
+
+// sendTechnicianEmails renders the shared branded layout once and sends it
+// to every technician in technicianUserIDs who has a verified email on
+// file — unlike customer/owner emails (always sent to whatever address is
+// on the account), technicians without a verified email are silently
+// skipped, and a booking with no verified-email technicians sends nothing.
+func (s *service) sendTechnicianEmails(bookingID uuid.UUID, technicianUserIDs []uuid.UUID, subject, title, subtitle string, body, infoNote template.HTML, ctaLabel, ctaURL string) {
+	if len(technicianUserIDs) == 0 {
+		return
+	}
+	emails, err := s.repo.GetVerifiedTechnicianEmails(context.Background(), technicianUserIDs)
+	if err != nil {
+		s.logger.Error("failed to fetch verified technician emails",
+			zap.String("booking_id", bookingID.String()),
+			zap.Error(err),
+		)
+		return
+	}
+	if len(emails) == 0 {
+		return
+	}
+
+	html, err := email.Render(email.TemplateData{
+		Title:        title,
+		Subtitle:     subtitle,
+		Body:         body,
+		InfoNote:     infoNote,
+		CTALabel:     ctaLabel,
+		CTAURL:       ctaURL,
+		AssetBaseURL: s.srv.FrontendURL,
+	})
+	if err != nil {
+		s.logger.Error("failed to render technician notification email", zap.Error(err))
+		return
+	}
+
+	if err := s.mailer.SendThreaded(emails, subject, html, bookingThreadKey(bookingID)); err != nil {
+		s.logger.Error("failed to send technician notification email",
+			zap.String("booking_id", bookingID.String()),
+			zap.Error(err),
+		)
+	}
+}
+
+func (s *service) sendTechnicianAssignedEmail(detail *BookingDetail, technicianUserIDs []uuid.UUID) {
+	body := template.HTML(fmt.Sprintf(`
+<p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello,</p>
+<p style="margin:0 0 20px 0; color:#334155; font-size:15px; line-height:1.6;">
+  You've been assigned to booking <strong>%s</strong> at <strong>%s</strong>, scheduled for <strong>%s</strong>.
+</p>`,
+		template.HTMLEscapeString(detail.Code),
+		template.HTMLEscapeString(detail.ShopName),
+		formatBookingScheduledTime(detail.ScheduledTime),
+	))
+
+	s.sendTechnicianEmails(detail.ID, technicianUserIDs,
+		fmt.Sprintf("New Task Assigned: %s", detail.Code),
+		"New Task Assigned",
+		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
+		body,
+		template.HTML(""),
+		"View Task",
+		technicianTaskURL(s.srv.FrontendURL, detail.ID),
+	)
+}
+
+func (s *service) sendTechnicianUnassignedEmail(detail *BookingDetail, technicianUserIDs []uuid.UUID) {
+	body := template.HTML(fmt.Sprintf(`
+<p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello,</p>
+<p style="margin:0 0 20px 0; color:#334155; font-size:15px; line-height:1.6;">
+  You're no longer assigned to booking <strong>%s</strong> at <strong>%s</strong>.
+</p>`,
+		template.HTMLEscapeString(detail.Code),
+		template.HTMLEscapeString(detail.ShopName),
+	))
+
+	s.sendTechnicianEmails(detail.ID, technicianUserIDs,
+		fmt.Sprintf("Task Reassigned: %s", detail.Code),
+		"Task Reassigned",
+		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
+		body,
+		template.HTML(""),
+		"View Your Tasks",
+		technicianTasksURL(s.srv.FrontendURL),
+	)
+}
+
+func (s *service) sendTechnicianRescheduledEmail(detail *BookingDetail, technicianUserIDs []uuid.UUID, newTime time.Time) {
+	body := template.HTML(fmt.Sprintf(`
+<p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello,</p>
+<p style="margin:0 0 20px 0; color:#334155; font-size:15px; line-height:1.6;">
+  Booking <strong>%s</strong> at <strong>%s</strong> has been rescheduled to <strong>%s</strong>.
+</p>`,
+		template.HTMLEscapeString(detail.Code),
+		template.HTMLEscapeString(detail.ShopName),
+		formatBookingScheduledTime(newTime),
+	))
+
+	s.sendTechnicianEmails(detail.ID, technicianUserIDs,
+		fmt.Sprintf("Booking Rescheduled: %s", detail.Code),
+		"Booking Rescheduled",
+		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
+		body,
+		template.HTML(""),
+		"View Task",
+		technicianTaskURL(s.srv.FrontendURL, detail.ID),
+	)
+}
+
+func (s *service) sendTechnicianCancelledEmail(detail *BookingDetail, technicianUserIDs []uuid.UUID, cancelledByLabel, reason string) {
+	body := template.HTML(fmt.Sprintf(`
+<p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello,</p>
+<p style="margin:0 0 20px 0; color:#334155; font-size:15px; line-height:1.6;">
+  Booking <strong>%s</strong> at <strong>%s</strong> has been cancelled by %s. You're no longer needed for this job.
+</p>`,
+		template.HTMLEscapeString(detail.Code),
+		template.HTMLEscapeString(detail.ShopName),
+		cancelledByLabel,
+	))
+
+	infoNote := template.HTML("")
+	if reason != "" {
+		infoNote = template.HTML(fmt.Sprintf(`<strong>Reason:</strong> %s`, template.HTMLEscapeString(reason)))
+	}
+
+	s.sendTechnicianEmails(detail.ID, technicianUserIDs,
+		fmt.Sprintf("Booking Cancelled: %s", detail.Code),
+		"Booking Cancelled",
+		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
+		body,
+		infoNote,
+		"View Your Tasks",
+		technicianTasksURL(s.srv.FrontendURL),
+	)
+}
+
 func (s *service) sendBookingConfirmedEmail(detail *BookingDetail, customerID uuid.UUID) {
 	_, customerName, err := s.repo.GetUserEmail(context.Background(), customerID)
 	if err != nil {
@@ -408,7 +559,7 @@ func (s *service) sendBookingConfirmedEmail(detail *BookingDetail, customerID uu
 	body := template.HTML(fmt.Sprintf(`
 <p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello %s,</p>
 <p style="margin:0 0 20px 0; color:#334155; font-size:15px; line-height:1.6;">
-  Good news — <strong>%s</strong> has confirmed your booking. Here's a quick summary:
+  Good news! <strong>%s</strong> has confirmed your booking. Here's a quick summary:
 </p>
 
 <table role="presentation" width="100%%" cellpadding="0" cellspacing="0" style="background-color:#f8fafc; border-radius:14px;">
@@ -428,7 +579,7 @@ func (s *service) sendBookingConfirmedEmail(detail *BookingDetail, customerID uu
 	))
 
 	s.sendBookingActionEmail(detail.ID, customerID,
-		fmt.Sprintf("Booking Confirmed – %s", detail.Code),
+		fmt.Sprintf("Booking Confirmed: %s", detail.Code),
 		"Booking Confirmed",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -455,7 +606,7 @@ func (s *service) sendBookingRejectedEmail(detail *BookingDetail, customerID uui
 	))
 
 	s.sendBookingActionEmail(detail.ID, customerID,
-		fmt.Sprintf("Booking Not Accepted – %s", detail.Code),
+		fmt.Sprintf("Booking Not Accepted: %s", detail.Code),
 		"Booking Not Accepted",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -485,7 +636,7 @@ func (s *service) sendBookingCancelledEmail(detail *BookingDetail, recipientUser
 	}
 
 	s.sendBookingActionEmail(detail.ID, recipientUserID,
-		fmt.Sprintf("Booking Cancelled – %s", detail.Code),
+		fmt.Sprintf("Booking Cancelled: %s", detail.Code),
 		"Booking Cancelled",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -498,7 +649,7 @@ func (s *service) sendBookingCancelledEmail(detail *BookingDetail, recipientUser
 // sendBookingRescheduledEmail notifies a recipient that a booking's time
 // has already changed (instant customer reschedule of a pending booking,
 // or a formal reschedule request that was just approved).
-func (s *service) sendBookingRescheduledEmail(detail *BookingDetail, recipientUserID uuid.UUID, recipientURL string) {
+func (s *service) sendBookingRescheduledEmail(detail *BookingDetail, recipientUserID uuid.UUID, newTime time.Time, recipientURL string) {
 	body := template.HTML(fmt.Sprintf(`
 <p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello,</p>
 <p style="margin:0 0 20px 0; color:#334155; font-size:15px; line-height:1.6;">
@@ -506,11 +657,11 @@ func (s *service) sendBookingRescheduledEmail(detail *BookingDetail, recipientUs
 </p>`,
 		template.HTMLEscapeString(detail.Code),
 		template.HTMLEscapeString(detail.ShopName),
-		formatBookingScheduledTime(detail.ScheduledTime),
+		formatBookingScheduledTime(newTime),
 	))
 
 	s.sendBookingActionEmail(detail.ID, recipientUserID,
-		fmt.Sprintf("Booking Rescheduled – %s", detail.Code),
+		fmt.Sprintf("Booking Rescheduled: %s", detail.Code),
 		"Booking Rescheduled",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -540,7 +691,7 @@ func (s *service) sendRescheduleRequestedEmail(detail *BookingDetail, recipientU
 	}
 
 	s.sendBookingActionEmail(detail.ID, recipientUserID,
-		fmt.Sprintf("Reschedule Requested – %s", detail.Code),
+		fmt.Sprintf("Reschedule Requested: %s", detail.Code),
 		"Reschedule Requested",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -568,7 +719,7 @@ func (s *service) sendRescheduleDeclinedEmail(detail *BookingDetail, recipientUs
 	}
 
 	s.sendBookingActionEmail(detail.ID, recipientUserID,
-		fmt.Sprintf("Reschedule Not Accepted – %s", detail.Code),
+		fmt.Sprintf("Reschedule Not Accepted: %s", detail.Code),
 		"Reschedule Not Accepted",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -584,7 +735,7 @@ func formatBookingServicePrice(svc ServiceDetail) string {
 	minPrice, _ := strconv.ParseFloat(svc.MinPrice, 64)
 	if svc.PricingMode == "range" && svc.MaxPrice != nil {
 		if maxPrice, err := strconv.ParseFloat(*svc.MaxPrice, 64); err == nil && maxPrice > minPrice {
-			return fmt.Sprintf("$%.2f – $%.2f", minPrice, maxPrice)
+			return fmt.Sprintf("$%.2f - $%.2f", minPrice, maxPrice)
 		}
 	}
 	if minPrice == 0 {
@@ -614,20 +765,35 @@ func formatBookingServiceSubtotal(svc ServiceDetail) string {
 	if minSub == maxSub {
 		return fmt.Sprintf("$%.2f", minSub)
 	}
-	return fmt.Sprintf("$%.2f – $%.2f", minSub, maxSub)
+	return fmt.Sprintf("$%.2f - $%.2f", minSub, maxSub)
 }
 
 func formatInvoiceEmailSection(inv *emailInvoice) template.HTML {
 	itemRows := ""
 	for _, item := range inv.Items {
 		unitPrice, _ := strconv.ParseFloat(item.UnitPrice, 64)
-		subtotal := unitPrice * float64(item.Quantity)
-		unitPriceStr := fmt.Sprintf("$%.2f", unitPrice)
-		subtotalStr := fmt.Sprintf("$%.2f", subtotal)
-		if unitPrice < 0 {
-			unitPriceStr = "TBD"
-			subtotalStr = "TBD"
+		isUnpriced := unitPrice < 0
+
+		priceLabel := fmt.Sprintf("$%.2f", unitPrice)
+		subtotalLabel := fmt.Sprintf("$%.2f", unitPrice*float64(item.Quantity))
+		if isUnpriced {
+			priceLabel = "Owner to price"
+			subtotalLabel = "Owner to price"
 		}
+
+		if item.IsCancelled {
+			itemRows += fmt.Sprintf(`
+      <tr>
+        <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; vertical-align:top;">
+          <span style="display:block; color:#94a3b8; font-size:14px; font-weight:600; text-decoration:line-through;">%s</span>
+          <span style="display:block; color:#64748b; font-size:12px; margin-top:2px;">Qty %d &times; %s</span>
+        </td>
+        <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; color:#f43f5e; font-size:14px; font-weight:600; text-align:right; vertical-align:top;">Cancelled</td>
+      </tr>`,
+				template.HTMLEscapeString(item.Name), item.Quantity, priceLabel)
+			continue
+		}
+
 		itemRows += fmt.Sprintf(`
       <tr>
         <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; vertical-align:top;">
@@ -636,36 +802,31 @@ func formatInvoiceEmailSection(inv *emailInvoice) template.HTML {
         </td>
         <td style="padding:10px 0; border-bottom:1px solid #e2e8f0; color:#0f172a; font-size:14px; font-weight:600; text-align:right; vertical-align:top;">%s</td>
       </tr>`,
-			template.HTMLEscapeString(item.Name), item.Quantity, unitPriceStr, subtotalStr)
+			template.HTMLEscapeString(item.Name), item.Quantity, priceLabel, subtotalLabel)
 	}
 
 	subtotalVal, _ := strconv.ParseFloat(inv.Subtotal, 64)
 	discountVal, _ := strconv.ParseFloat(inv.Discount, 64)
 	totalVal, _ := strconv.ParseFloat(inv.Total, 64)
 
-	discountRow := ""
-	if discountVal > 0 {
-		discountRow = fmt.Sprintf(`
-      <tr>
-        <td style="padding:4px 0; color:#64748b; font-size:13px;">Discount</td>
-        <td style="padding:4px 0; color:#16a34a; font-size:13px; font-weight:600; text-align:right;">-$%.2f</td>
-      </tr>`, discountVal)
-	}
-
 	return template.HTML(fmt.Sprintf(`
-<p style="margin:16px 0 4px 0; color:#0f172a; font-size:14px; font-weight:700;">Invoice %s</p>
+<p style="margin:20px 0 8px 0; color:#64748b; font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.08em;">Invoice %s</p>
 <table role="presentation" width="100%%" cellpadding="0" cellspacing="0">
   %s
   <tr>
     <td style="padding:10px 0 4px 0; color:#64748b; font-size:13px;">Subtotal</td>
     <td style="padding:10px 0 4px 0; color:#0f172a; font-size:13px; font-weight:600; text-align:right;">$%.2f</td>
-  </tr>%s
+  </tr>
+  <tr>
+    <td style="padding:4px 0; color:#059669; font-size:13px;">Discount</td>
+    <td style="padding:4px 0; color:#059669; font-size:13px; font-weight:600; text-align:right;">-$%.2f</td>
+  </tr>
   <tr>
     <td style="padding:8px 0 0 0; border-top:2px solid #0f172a; color:#0f172a; font-size:14px; font-weight:700;">Total</td>
     <td style="padding:8px 0 0 0; border-top:2px solid #0f172a; color:#0f172a; font-size:15px; font-weight:700; text-align:right;">$%.2f</td>
   </tr>
 </table>`,
-		template.HTMLEscapeString(inv.Code), itemRows, subtotalVal, discountRow, totalVal))
+		template.HTMLEscapeString(inv.Code), itemRows, subtotalVal, discountVal, totalVal))
 }
 
 func formatBookingEstimatedTotal(services []ServiceDetail) string {
@@ -681,7 +842,7 @@ func formatBookingEstimatedTotal(services []ServiceDetail) string {
 	if totalMin == totalMax {
 		return fmt.Sprintf("$%.2f", totalMin)
 	}
-	return fmt.Sprintf("$%.2f – $%.2f", totalMin, totalMax)
+	return fmt.Sprintf("$%.2f - $%.2f", totalMin, totalMax)
 }
 
 func (s *service) ListMyBookings(ctx context.Context, customerID uuid.UUID, f BookingFilter) ([]BookingInfo, int64, error) {
@@ -713,23 +874,24 @@ func (s *service) CancelMyBooking(ctx context.Context, customerID, bookingID uui
 		Body:     "A customer has cancelled their booking.",
 		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
 	})
-	if techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID); terr == nil {
-		for _, techUserID := range techUserIDs {
-			s.notify(techUserID, notification.Event{
-				ID:       bookingID.String(),
-				Role:     "technician",
-				Type:     "booking_cancelled",
-				Title:    "Booking Cancelled",
-				Body:     "The customer has cancelled this booking.",
-				Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
-			})
-		}
-	} else {
+	techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID)
+	if terr != nil {
 		s.logger.Error("failed to fetch technicians for cancellation notification", zap.Error(terr))
+	}
+	for _, techUserID := range techUserIDs {
+		s.notify(techUserID, notification.Event{
+			ID:       bookingID.String(),
+			Role:     "technician",
+			Type:     "booking_cancelled",
+			Title:    "Booking Cancelled",
+			Body:     "The customer has cancelled this booking.",
+			Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
+		})
 	}
 	if detail, derr := s.repo.GetBookingDetailByID(ctx, bookingID); derr == nil {
 		ownerURL := fmt.Sprintf("%s/shop-owner/bookings/%s", s.srv.FrontendURL, bookingID)
 		go s.sendBookingCancelledEmail(detail, ownerUserID, "the customer", reason, ownerURL)
+		go s.sendTechnicianCancelledEmail(detail, techUserIDs, "the customer", reason)
 	} else {
 		s.logger.Error("failed to fetch booking detail for cancellation email", zap.Error(derr))
 	}
@@ -754,7 +916,7 @@ func (s *service) RescheduleDirectly(ctx context.Context, customerID, bookingID 
 	})
 	if detail, derr := s.repo.GetBookingDetailByID(ctx, bookingID); derr == nil {
 		ownerURL := fmt.Sprintf("%s/shop-owner/bookings/%s", s.srv.FrontendURL, bookingID)
-		go s.sendBookingRescheduledEmail(detail, ownerUserID, ownerURL)
+		go s.sendBookingRescheduledEmail(detail, ownerUserID, newTime, ownerURL)
 	} else {
 		s.logger.Error("failed to fetch booking detail for reschedule email", zap.Error(derr))
 	}
@@ -971,7 +1133,7 @@ func (s *service) sendTechnicianOnTheWayEmail(detail *BookingDetail) {
 	))
 
 	s.sendBookingActionEmail(detail.ID, detail.CustomerID,
-		fmt.Sprintf("Technician On The Way – %s", detail.Code),
+		fmt.Sprintf("Technician On The Way: %s", detail.Code),
 		"Technician On The Way",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -998,7 +1160,7 @@ func (s *service) sendTechnicianArrivedEmail(detail *BookingDetail) {
 	))
 
 	s.sendBookingActionEmail(detail.ID, detail.CustomerID,
-		fmt.Sprintf("Technician Arrived – %s", detail.Code),
+		fmt.Sprintf("Technician Arrived: %s", detail.Code),
 		"Technician Arrived",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -1019,7 +1181,7 @@ func (s *service) sendCheckingStartedEmail(detail *BookingDetail, ownerUserID uu
 	))
 
 	s.sendBookingActionEmail(detail.ID, ownerUserID,
-		fmt.Sprintf("Checking Started – %s", detail.Code),
+		fmt.Sprintf("Checking Started: %s", detail.Code),
 		"Checking Started",
 		fmt.Sprintf("Booking %s", detail.Code),
 		body,
@@ -1041,7 +1203,7 @@ func (s *service) sendBookingCompletedEmail(detail *BookingDetail, recipientUser
 		bodyText = fmt.Sprintf(`
 <p style="margin:0 0 16px 0; color:#334155; font-size:15px; line-height:1.6;">Hello %s,</p>
 <p style="margin:0 0 20px 0; color:#334155; font-size:15px; line-height:1.6;">
-  Great news — your repair for booking <strong>%s</strong> at <strong>%s</strong> is complete.
+  Great news! Your repair for booking <strong>%s</strong> at <strong>%s</strong> is complete.
 </p>`,
 			template.HTMLEscapeString(greetingName),
 			template.HTMLEscapeString(detail.Code),
@@ -1064,7 +1226,7 @@ func (s *service) sendBookingCompletedEmail(detail *BookingDetail, recipientUser
 	}
 
 	s.sendBookingActionEmail(detail.ID, recipientUserID,
-		fmt.Sprintf("Repair Completed – %s", detail.Code),
+		fmt.Sprintf("Repair Completed: %s", detail.Code),
 		"Repair Completed",
 		fmt.Sprintf("Booking %s at %s", detail.Code, detail.ShopName),
 		body,
@@ -1175,23 +1337,24 @@ func (s *service) CancelShopBooking(ctx context.Context, ownerID, bookingID uuid
 		Body:     fmt.Sprintf("Your booking has been cancelled by the shop. Reason: %s", reason),
 		Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
 	})
-	if techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID); terr == nil {
-		for _, techUserID := range techUserIDs {
-			s.notify(techUserID, notification.Event{
-				ID:       bookingID.String(),
-				Role:     "technician",
-				Type:     "booking_cancelled",
-				Title:    "Booking Cancelled",
-				Body:     "This booking has been cancelled by the shop.",
-				Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
-			})
-		}
-	} else {
+	techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID)
+	if terr != nil {
 		s.logger.Error("failed to fetch technicians for cancellation notification", zap.Error(terr))
+	}
+	for _, techUserID := range techUserIDs {
+		s.notify(techUserID, notification.Event{
+			ID:       bookingID.String(),
+			Role:     "technician",
+			Type:     "booking_cancelled",
+			Title:    "Booking Cancelled",
+			Body:     "This booking has been cancelled by the shop.",
+			Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
+		})
 	}
 	if detail, derr := s.repo.GetBookingAsOwner(ctx, bookingID, shopID); derr == nil {
 		customerURL := fmt.Sprintf("%s/customer/bookings/%s", s.srv.FrontendURL, bookingID)
 		go s.sendBookingCancelledEmail(detail, customerID, "the shop", reason, customerURL)
+		go s.sendTechnicianCancelledEmail(detail, techUserIDs, "the shop", reason)
 	} else {
 		s.logger.Error("failed to fetch booking detail for cancellation email", zap.Error(derr))
 	}
@@ -1234,6 +1397,13 @@ func (s *service) AssignTechnician(ctx context.Context, ownerID, bookingID uuid.
 			Body:     fmt.Sprintf("You've been assigned to booking %s.", detail.Code),
 			Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
 		})
+	}
+
+	if len(removedTechnicianUserIDs) > 0 {
+		go s.sendTechnicianUnassignedEmail(detail, removedTechnicianUserIDs)
+	}
+	if len(addedTechnicianUserIDs) > 0 {
+		go s.sendTechnicianAssignedEmail(detail, addedTechnicianUserIDs)
 	}
 
 	// Resubmitting the exact same set of technicians is a no-op — nothing
@@ -1321,26 +1491,27 @@ func (s *service) RespondRescheduleRequest(ctx context.Context, responderID, req
 			Metadata: []byte(fmt.Sprintf(`{"reschedule_id":%q,"booking_id":%q}`,
 				requestID, bookingID)),
 		})
-		if techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID); terr == nil {
-			code := bookingID.String()
-			if derr == nil {
-				code = detail.Code
-			}
-			for _, techUserID := range techUserIDs {
-				s.notify(techUserID, notification.Event{
-					ID:       bookingID.String(),
-					Role:     "technician",
-					Type:     "booking_rescheduled",
-					Title:    "Booking Rescheduled",
-					Body:     fmt.Sprintf("Booking %s has been rescheduled to %s.", code, proposedTime.Format(time.RFC3339)),
-					Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
-				})
-			}
-		} else {
+		techUserIDs, terr := s.repo.GetAssignedTechnicianUserIDs(ctx, bookingID)
+		if terr != nil {
 			s.logger.Error("failed to fetch technicians for reschedule-approved notification", zap.Error(terr))
 		}
+		code := bookingID.String()
 		if derr == nil {
-			go s.sendBookingRescheduledEmail(detail, approvedRequesterID, s.recipientBookingURL(detail, approvedRequesterID))
+			code = detail.Code
+		}
+		for _, techUserID := range techUserIDs {
+			s.notify(techUserID, notification.Event{
+				ID:       bookingID.String(),
+				Role:     "technician",
+				Type:     "booking_rescheduled",
+				Title:    "Booking Rescheduled",
+				Body:     fmt.Sprintf("Booking %s has been rescheduled to %s.", code, proposedTime.Format(time.RFC3339)),
+				Metadata: []byte(fmt.Sprintf(`{"booking_id":%q}`, bookingID)),
+			})
+		}
+		if derr == nil {
+			go s.sendBookingRescheduledEmail(detail, approvedRequesterID, proposedTime, s.recipientBookingURL(detail, approvedRequesterID))
+			go s.sendTechnicianRescheduledEmail(detail, techUserIDs, proposedTime)
 		} else {
 			s.logger.Error("failed to fetch booking detail for reschedule-approved email", zap.Error(derr))
 		}

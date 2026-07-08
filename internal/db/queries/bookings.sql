@@ -48,7 +48,7 @@ JOIN bookings b ON b.id = ba.booking_id
 JOIN technicians t ON t.id = ba.technician_id
 WHERE t.shop_id = @shop_id
   AND b.id != @exclude_booking_id
-  AND b.status IN ('assigned', 'on_the_way', 'arrived', 'checking', 'repairing')
+  AND b.status IN ('confirmed', 'assigned', 'on_the_way', 'arrived', 'checking', 'repairing')
   AND b.scheduled_time < @date_end
   AND b.scheduled_time + (b.total_estimated_duration * INTERVAL '1 minute') > @date_start;
 
@@ -130,7 +130,7 @@ SELECT EXISTS(
     WHERE customer_id = @customer_id
       AND shop_id = @shop_id
       AND scheduled_time = @scheduled_time
-      AND status NOT IN ('rejected', 'cancelled')
+      AND status NOT IN ('rejected', 'cancelled', 'completed')
 ) AS duplicate;
 
 -- name: CountPendingCustomerBookingsAtShop :one
@@ -292,6 +292,7 @@ SELECT b.id, b.code, b.shop_id, s.name AS shop_name,
        COALESCE(u.profile_image_url, '') AS customer_profile_image_url,
        b.type::text, b.status::text,
        b.scheduled_time, b.total_estimated_duration, b.created_at, b.updated_at,
+       b.phone_number,
        ARRAY(
            SELECT bs.service_name
            FROM booking_services bs
