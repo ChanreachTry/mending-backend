@@ -428,6 +428,8 @@ func (h *Handler) rescheduleDirectly(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "only pending bookings can be directly rescheduled"})
 		case errors.Is(err, ErrPendingRescheduleExists):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		case errors.Is(err, ErrDuplicateBookingRequest):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "code": "duplicate_booking_request"})
 		case errors.Is(err, ErrSlotUnavailable):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		case errors.As(err, &ve):

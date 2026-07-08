@@ -348,9 +348,11 @@ func (r *repository) CheckCreateBookingAllowed(ctx context.Context, input Create
 	q := sqlc.New(r.pool)
 
 	isDuplicate, err := q.CheckDuplicateBookingRequest(ctx, sqlc.CheckDuplicateBookingRequestParams{
-		CustomerID:    input.CustomerID,
-		ShopID:        input.ShopID,
-		ScheduledTime: input.ScheduledTime,
+		CustomerID:       input.CustomerID,
+		ShopID:           input.ShopID,
+		ScheduledTime:    input.ScheduledTime,
+		Type:             sqlc.BookingType(input.Type),
+		ExcludeBookingID: uuid.Nil,
 	})
 	if err != nil {
 		return fmt.Errorf("check duplicate booking: %w", err)
@@ -409,6 +411,7 @@ func (r *repository) CreateBooking(ctx context.Context, input CreateBookingInput
 	}
 	isDuplicate, err := qtx.CheckDuplicateBookingRequest(ctx, sqlc.CheckDuplicateBookingRequestParams{
 		CustomerID: input.CustomerID, ShopID: input.ShopID, ScheduledTime: input.ScheduledTime,
+		Type: sqlc.BookingType(input.Type), ExcludeBookingID: uuid.Nil,
 	})
 	if err != nil {
 		return nil, uuid.Nil, fmt.Errorf("check duplicate booking: %w", err)
@@ -1454,7 +1457,7 @@ func autoCreateInvoice(ctx context.Context, q *sqlc.Queries, bookingID uuid.UUID
 // row for audit history. Returns the shop owner's user ID so the caller can
 // notify them, since this bypasses them entirely.
 func (r *repository) RescheduleDirectly(ctx context.Context, bookingID, customerID uuid.UUID, newTime time.Time) (uuid.UUID, error) {
-	_, _, ownerUserID, status, _, err := r.getBookingParties(ctx, bookingID)
+	_, shopID, ownerUserID, status, bookingType, err := r.getBookingParties(ctx, bookingID)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -1480,6 +1483,21 @@ func (r *repository) RescheduleDirectly(ctx context.Context, bookingID, customer
 	}
 	if hasPending {
 		return uuid.Nil, ErrPendingRescheduleExists
+	}
+
+	// A no-approval-needed direct reschedule must not let the customer land
+	// this booking on the same shop+time+type as another of their own active
+	// bookings — that's the same duplicate-slot outcome CheckDuplicateBookingRequest
+	// blocks at creation, just reached via reschedule instead.
+	isDuplicate, err := q.CheckDuplicateBookingRequest(ctx, sqlc.CheckDuplicateBookingRequestParams{
+		CustomerID: customerID, ShopID: shopID, ScheduledTime: newTime,
+		Type: sqlc.BookingType(bookingType), ExcludeBookingID: bookingID,
+	})
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("check duplicate booking: %w", err)
+	}
+	if isDuplicate {
+		return uuid.Nil, ErrDuplicateBookingRequest
 	}
 
 	// Re-verify availability at the new time.

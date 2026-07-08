@@ -20,9 +20,12 @@ type Querier interface {
 	ApproveShopRegistration(ctx context.Context, arg ApproveShopRegistrationParams) (ApproveShopRegistrationRow, error)
 	AssignRoleToUser(ctx context.Context, arg AssignRoleToUserParams) error
 	CancelBookingWithReason(ctx context.Context, arg CancelBookingWithReasonParams) error
-	// True if this customer already submitted an equivalent active booking for
-	// this shop+time. This prevents late client retries from creating duplicates
-	// after a slow image upload succeeds but the browser misses the response.
+	// True if this customer already has another active booking of the same type
+	// at this shop+time. This prevents late client retries from creating
+	// duplicates after a slow image upload succeeds but the browser misses the
+	// response, and (via exclude_booking_id) also guards the no-approval-needed
+	// direct-reschedule path against landing on another of the customer's own
+	// active bookings.
 	CheckDuplicateBookingRequest(ctx context.Context, arg CheckDuplicateBookingRequestParams) (bool, error)
 	CheckEmailExistsExcluding(ctx context.Context, arg CheckEmailExistsExcludingParams) (bool, error)
 	// ---- reschedule requests ----

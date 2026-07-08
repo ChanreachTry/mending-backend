@@ -122,14 +122,19 @@ WHERE id = ANY(@ids::uuid[]) AND shop_id = @shop_id;
 SELECT pg_advisory_xact_lock(hashtextextended(@lock_key::text, 0));
 
 -- name: CheckDuplicateBookingRequest :one
--- True if this customer already submitted an equivalent active booking for
--- this shop+time. This prevents late client retries from creating duplicates
--- after a slow image upload succeeds but the browser misses the response.
+-- True if this customer already has another active booking of the same type
+-- at this shop+time. This prevents late client retries from creating
+-- duplicates after a slow image upload succeeds but the browser misses the
+-- response, and (via exclude_booking_id) also guards the no-approval-needed
+-- direct-reschedule path against landing on another of the customer's own
+-- active bookings.
 SELECT EXISTS(
     SELECT 1 FROM bookings
     WHERE customer_id = @customer_id
       AND shop_id = @shop_id
       AND scheduled_time = @scheduled_time
+      AND type = @type::booking_type
+      AND id != @exclude_booking_id
       AND status NOT IN ('rejected', 'cancelled', 'completed')
 ) AS duplicate;
 

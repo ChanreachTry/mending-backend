@@ -47,21 +47,34 @@ SELECT EXISTS(
     WHERE customer_id = $1
       AND shop_id = $2
       AND scheduled_time = $3
+      AND type = $4::booking_type
+      AND id != $5
       AND status NOT IN ('rejected', 'cancelled', 'completed')
 ) AS duplicate
 `
 
 type CheckDuplicateBookingRequestParams struct {
-	CustomerID    uuid.UUID `json:"customer_id"`
-	ShopID        uuid.UUID `json:"shop_id"`
-	ScheduledTime time.Time `json:"scheduled_time"`
+	CustomerID       uuid.UUID   `json:"customer_id"`
+	ShopID           uuid.UUID   `json:"shop_id"`
+	ScheduledTime    time.Time   `json:"scheduled_time"`
+	Type             BookingType `json:"type"`
+	ExcludeBookingID uuid.UUID   `json:"exclude_booking_id"`
 }
 
-// True if this customer already submitted an equivalent active booking for
-// this shop+time. This prevents late client retries from creating duplicates
-// after a slow image upload succeeds but the browser misses the response.
+// True if this customer already has another active booking of the same type
+// at this shop+time. This prevents late client retries from creating
+// duplicates after a slow image upload succeeds but the browser misses the
+// response, and (via exclude_booking_id) also guards the no-approval-needed
+// direct-reschedule path against landing on another of the customer's own
+// active bookings.
 func (q *Queries) CheckDuplicateBookingRequest(ctx context.Context, arg CheckDuplicateBookingRequestParams) (bool, error) {
-	row := q.db.QueryRow(ctx, checkDuplicateBookingRequest, arg.CustomerID, arg.ShopID, arg.ScheduledTime)
+	row := q.db.QueryRow(ctx, checkDuplicateBookingRequest,
+		arg.CustomerID,
+		arg.ShopID,
+		arg.ScheduledTime,
+		arg.Type,
+		arg.ExcludeBookingID,
+	)
 	var duplicate bool
 	err := row.Scan(&duplicate)
 	return duplicate, err
