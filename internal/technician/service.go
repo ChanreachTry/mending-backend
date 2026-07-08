@@ -199,12 +199,16 @@ func (s *service) UpdateTechnician(ctx context.Context, ownerID, techID uuid.UUI
 	// An owner resetting a technician's password is an administrative action
 	// on someone else's account, not the technician proving their own
 	// identity — the old password is being invalidated by a third party, so
-	// any existing session under it should be killed immediately.
+	// any existing session under it should be killed immediately. Mirrors
+	// profile.Service.ChangePassword's self-service flow: revoke server-side,
+	// then push session_revoked so any already-open tab/device signs out
+	// immediately instead of waiting out its access token.
 	if resettingPassword {
 		if err := s.authSvc.LogoutAll(ctx, techInfo.UserID); err != nil {
 			s.logger.Warn("failed to revoke technician sessions after password reset",
 				zap.String("user_id", techInfo.UserID.String()), zap.Error(err))
 		}
+		go s.hub.Publish(techInfo.UserID, notification.Event{Role: "technician", Type: "session_revoked"})
 	}
 
 	if emailChange != nil {
