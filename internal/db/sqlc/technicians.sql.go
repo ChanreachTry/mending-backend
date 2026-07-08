@@ -69,9 +69,10 @@ func (q *Queries) CreateTechnicianSchedule(ctx context.Context, arg CreateTechni
 	return err
 }
 
-const deactivateTechnician = `-- name: DeactivateTechnician :execrows
+const deactivateTechnician = `-- name: DeactivateTechnician :one
 UPDATE technicians SET is_active = FALSE
 WHERE id = $1 AND shop_id = $2 AND is_active = TRUE
+RETURNING user_id
 `
 
 type DeactivateTechnicianParams struct {
@@ -79,12 +80,11 @@ type DeactivateTechnicianParams struct {
 	ShopID uuid.UUID `json:"shop_id"`
 }
 
-func (q *Queries) DeactivateTechnician(ctx context.Context, arg DeactivateTechnicianParams) (int64, error) {
-	result, err := q.db.Exec(ctx, deactivateTechnician, arg.ID, arg.ShopID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) DeactivateTechnician(ctx context.Context, arg DeactivateTechnicianParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, deactivateTechnician, arg.ID, arg.ShopID)
+	var user_id uuid.UUID
+	err := row.Scan(&user_id)
+	return user_id, err
 }
 
 const getActiveTechnicianUserID = `-- name: GetActiveTechnicianUserID :one

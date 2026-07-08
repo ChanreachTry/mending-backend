@@ -13,13 +13,18 @@ import (
 	"github.com/ChanreachTry/mending-backend/internal/config"
 )
 
-// PasswordChangeChecker resolves when a user's local password last changed,
-// so RequireAuth can reject access tokens issued before that change even
-// though they're still cryptographically valid and unexpired. Implemented
-// by auth.Repository; hasLocalPassword is false for OAuth-only accounts
-// (customer/shop owner), which have nothing to invalidate against.
+// PasswordChangeChecker resolves facts about a user's account that can make
+// an otherwise still-valid, unexpired access token stale: their local
+// password changing, or (for technicians) the account being deactivated by
+// the shop owner. Implemented by auth.Repository; hasLocalPassword is false
+// for OAuth-only accounts (customer/shop owner), which have nothing to
+// invalidate against.
 type PasswordChangeChecker interface {
 	GetPasswordChangedAt(ctx context.Context, userID uuid.UUID) (changedAt time.Time, hasLocalPassword bool, err error)
+	// IsTechnicianActive reports whether a technician account is still
+	// active. Only meaningful when the token's role is "technician"; other
+	// roles have no technicians row and this is never called for them.
+	IsTechnicianActive(ctx context.Context, userID uuid.UUID) (bool, error)
 }
 
 const passwordChangeCacheTTL = 60 * time.Second
@@ -27,6 +32,7 @@ const passwordChangeCacheTTL = 60 * time.Second
 type passwordChangeCacheEntry struct {
 	changedAt        time.Time
 	hasLocalPassword bool
+	isActive         bool
 	cachedAt         time.Time
 }
 
@@ -49,27 +55,37 @@ func (c *passwordChangeCache) get(
 	ctx context.Context,
 	checker PasswordChangeChecker,
 	userID uuid.UUID,
-) (time.Time, bool, error) {
+	role string,
+) (time.Time, bool, bool, error) {
 	c.mu.Lock()
 	entry, ok := c.entries[userID]
 	c.mu.Unlock()
 	if ok && time.Since(entry.cachedAt) < passwordChangeCacheTTL {
-		return entry.changedAt, entry.hasLocalPassword, nil
+		return entry.changedAt, entry.hasLocalPassword, entry.isActive, nil
 	}
 
 	changedAt, hasLocalPassword, err := checker.GetPasswordChangedAt(ctx, userID)
 	if err != nil {
-		return time.Time{}, false, err
+		return time.Time{}, false, false, err
+	}
+
+	isActive := true
+	if role == "technician" {
+		isActive, err = checker.IsTechnicianActive(ctx, userID)
+		if err != nil {
+			return time.Time{}, false, false, err
+		}
 	}
 
 	c.mu.Lock()
 	c.entries[userID] = passwordChangeCacheEntry{
 		changedAt:        changedAt,
 		hasLocalPassword: hasLocalPassword,
+		isActive:         isActive,
 		cachedAt:         time.Now(),
 	}
 	c.mu.Unlock()
-	return changedAt, hasLocalPassword, nil
+	return changedAt, hasLocalPassword, isActive, nil
 }
 
 func (c *passwordChangeCache) cleanup() {
@@ -106,11 +122,16 @@ func RequireAuth(cfg *config.AuthConfig, passwordChecker PasswordChangeChecker) 
 		// is a defense-in-depth layer on top of normal JWT validation, not
 		// the primary auth gate, so an infra hiccup here shouldn't lock
 		// every authenticated user out of the app.
-		changedAt, hasLocalPassword, err := cache.get(c.Request.Context(), passwordChecker, claims.UserID)
-		if err == nil && hasLocalPassword && claims.IssuedAt != nil &&
-			claims.IssuedAt.Time.Before(changedAt) {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session revoked, please sign in again"})
-			return
+		changedAt, hasLocalPassword, isActive, err := cache.get(c.Request.Context(), passwordChecker, claims.UserID, claims.Role)
+		if err == nil {
+			if hasLocalPassword && claims.IssuedAt != nil && claims.IssuedAt.Time.Before(changedAt) {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session revoked, please sign in again"})
+				return
+			}
+			if !isActive {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "account deactivated"})
+				return
+			}
 		}
 
 		c.Set("claims", claims)

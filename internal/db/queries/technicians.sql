@@ -102,6 +102,7 @@ SELECT user_id FROM technicians WHERE id = @id;
 -- name: ClearTechnicianSchedule :exec
 DELETE FROM technician_schedules WHERE technician_id = @technician_id;
 
--- name: DeactivateTechnician :execrows
+-- name: DeactivateTechnician :one
 UPDATE technicians SET is_active = FALSE
-WHERE id = @id AND shop_id = @shop_id AND is_active = TRUE;
+WHERE id = @id AND shop_id = @shop_id AND is_active = TRUE
+RETURNING user_id;

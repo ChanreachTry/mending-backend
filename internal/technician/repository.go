@@ -352,14 +352,30 @@ func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, r
 }
 
 func (r *repository) DeleteTechnician(ctx context.Context, techID, shopID uuid.UUID) error {
-	rowsAffected, err := sqlc.New(r.pool).DeactivateTechnician(ctx, sqlc.DeactivateTechnicianParams{ID: techID, ShopID: shopID})
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	q := sqlc.New(tx)
+
+	userID, err := q.DeactivateTechnician(ctx, sqlc.DeactivateTechnicianParams{ID: techID, ShopID: shopID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrTechnicianNotFound
+		}
 		return fmt.Errorf("delete technician: %w", err)
 	}
-	if rowsAffected == 0 {
-		return ErrTechnicianNotFound
+
+	// users.username is globally UNIQUE and this row is never hard-deleted,
+	// so free the original username for reuse by a future hire — the
+	// account is already unusable (is_active = FALSE blocks login).
+	if err := q.MangleUsernameForDeactivation(ctx, userID); err != nil {
+		return fmt.Errorf("free technician username: %w", err)
 	}
-	return nil
+
+	return tx.Commit(ctx)
 }
 
 func (r *repository) CheckEmailExists(ctx context.Context, email string, excludeUserID uuid.UUID) (bool, error) {

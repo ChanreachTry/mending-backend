@@ -61,7 +61,7 @@ type Querier interface {
 	CreateTechnicianRecord(ctx context.Context, arg CreateTechnicianRecordParams) (CreateTechnicianRecordRow, error)
 	CreateTechnicianSchedule(ctx context.Context, arg CreateTechnicianScheduleParams) error
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
-	DeactivateTechnician(ctx context.Context, arg DeactivateTechnicianParams) (int64, error)
+	DeactivateTechnician(ctx context.Context, arg DeactivateTechnicianParams) (uuid.UUID, error)
 	DeleteAllUserSessions(ctx context.Context, userID uuid.UUID) error
 	DeleteBookingAssignmentForTechnician(ctx context.Context, arg DeleteBookingAssignmentForTechnicianParams) error
 	DeleteCustomerAddress(ctx context.Context, arg DeleteCustomerAddressParams) error
@@ -181,6 +181,12 @@ type Querier interface {
 	ListTechnicianSchedule(ctx context.Context, technicianID uuid.UUID) ([]ListTechnicianScheduleRow, error)
 	// ---- technician tasks ----
 	ListTechnicianTasks(ctx context.Context, technicianUserID uuid.UUID) ([]ListTechnicianTasksRow, error)
+	// Frees the username for reuse when a technician account is deactivated:
+	// users.username is globally UNIQUE and the row is never hard-deleted, so
+	// without this the original username stays reserved forever. The account
+	// is already unusable (is_active = FALSE blocks login), so the new value
+	// only needs to stay unique, not human-facing.
+	MangleUsernameForDeactivation(ctx context.Context, id uuid.UUID) error
 	MarkAllNotificationsRead(ctx context.Context, arg MarkAllNotificationsReadParams) error
 	MarkEmailVerified(ctx context.Context, id uuid.UUID) error
 	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) error

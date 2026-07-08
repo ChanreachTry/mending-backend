@@ -329,6 +329,13 @@ func (s *service) DeleteTechnician(ctx context.Context, ownerID, techID uuid.UUI
 		s.logger.Warn("failed to revoke technician sessions after deactivation",
 			zap.String("user_id", techInfo.UserID.String()), zap.Error(err))
 	}
+	// requireAuth's own is_active check (see middleware.PasswordChangeChecker)
+	// catches this within one cache TTL window regardless, but push a live
+	// event too so an already-open tab signs out immediately instead of
+	// waiting on that. Distinct type from "session_revoked" so the
+	// frontend can show accurate wording instead of implying a password
+	// change.
+	go s.hub.Publish(techInfo.UserID, notification.Event{Role: "technician", Type: "account_deactivated"})
 	return nil
 }
 

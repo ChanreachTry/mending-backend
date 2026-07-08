@@ -184,6 +184,22 @@ func (q *Queries) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 	return i, err
 }
 
+const mangleUsernameForDeactivation = `-- name: MangleUsernameForDeactivation :exec
+UPDATE users SET
+  username = username || '_deleted_' || left(id::text, 8)
+WHERE id = $1
+`
+
+// Frees the username for reuse when a technician account is deactivated:
+// users.username is globally UNIQUE and the row is never hard-deleted, so
+// without this the original username stays reserved forever. The account
+// is already unusable (is_active = FALSE blocks login), so the new value
+// only needs to stay unique, not human-facing.
+func (q *Queries) MangleUsernameForDeactivation(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, mangleUsernameForDeactivation, id)
+	return err
+}
+
 const markEmailVerified = `-- name: MarkEmailVerified :exec
 UPDATE users SET
   is_email_verified = TRUE

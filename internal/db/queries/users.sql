@@ -58,6 +58,16 @@ UPDATE users SET
 WHERE id = @id
 RETURNING *;
 
+-- name: MangleUsernameForDeactivation :exec
+-- Frees the username for reuse when a technician account is deactivated:
+-- users.username is globally UNIQUE and the row is never hard-deleted, so
+-- without this the original username stays reserved forever. The account
+-- is already unusable (is_active = FALSE blocks login), so the new value
+-- only needs to stay unique, not human-facing.
+UPDATE users SET
+  username = username || '_deleted_' || left(id::text, 8)
+WHERE id = @id;
+
 -- name: PatchUserProfile :exec
 UPDATE users SET
   full_name         = CASE WHEN @full_name::text <> '' THEN @full_name::text ELSE full_name END,
