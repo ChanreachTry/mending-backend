@@ -170,8 +170,7 @@ func (r *repository) CreateNotification(ctx context.Context, userID uuid.UUID, r
 // excludeBookingID (pass uuid.Nil for none) excludes that booking's own
 // current technician assignment from the busy-window check, so rescheduling
 // a booking doesn't show its own existing slot as unavailable. minLeadMinutes
-// overrides the default 15-minute lead time (pass 0 for the default) — used
-// by reschedule flows, which require a stricter 1-4 hour minimum lead.
+// overrides the default 15-minute lead time (pass 0 for the default).
 func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, date time.Time, durationMins int, excludeBookingID uuid.UUID, minLeadMinutes int, localNowMinutes int, slotIntervalMins int) ([]time.Time, error) {
 	q := sqlc.New(r.pool)
 	dow := int16(date.Weekday()) // 0=Sun … 6=Sat — matches DB constraint
@@ -199,7 +198,12 @@ func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, da
 	}
 
 	// 3. Busy windows for all technicians of this shop on this date.
-	dateStart := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, time.UTC)
+	// dateStart must be a real, correctly-zoned instant, not UTC-midnight of
+	// the naive date — busy windows below come from bookings.scheduled_time,
+	// a true timestamptz, so slot times built from dateStart need to be true
+	// instants too, or the overlap comparison below silently compares
+	// unrelated moments and never detects a real conflict.
+	dateStart := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, shopLocalTime)
 	dateEnd := dateStart.Add(24 * time.Hour)
 
 	type busyWindow struct {
@@ -230,9 +234,8 @@ func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, da
 	var minBookingTime time.Time
 	if localNowMinutes >= 0 {
 		// Client provided its local wall-clock time as minutes-from-midnight.
-		// Slots are generated in the same "local-hours-as-UTC-offset" frame,
-		// so we compare against dateStart + (localNow + lead) rather than
-		// time.Now().UTC(), which would be in a different timezone frame.
+		// dateStart is a real shopLocalTime instant, so adding local minutes
+		// directly still yields a correct real instant to compare against.
 		minBookingTime = dateStart.Add(time.Duration(localNowMinutes)*time.Minute + leadTime)
 	} else {
 		minBookingTime = time.Now().UTC().Add(leadTime)
@@ -255,12 +258,28 @@ func (r *repository) GetAvailableSlots(ctx context.Context, shopID uuid.UUID, da
 		for _, ts := range schedules {
 			startMin := int(ts.StartTime.Microseconds / 1_000_000 / 60)
 			endMin := int(ts.EndTime.Microseconds / 1_000_000 / 60)
-			if slotMin < startMin || slotMin+durationMins > endMin {
-				continue // slot doesn't fully fit inside technician's scheduled hours
+			// When overtime bookings are allowed, only the slot's start needs
+			// to fit the technician's schedule — the job may run past their
+			// scheduled end. Otherwise the full duration must fit before it.
+			scheduleFitEnd := endMin - durationMins
+			if allowOvertimeBookings {
+				scheduleFitEnd = endMin
+			}
+			if slotMin < startMin || slotMin > scheduleFitEnd {
+				continue
+			}
+			// conflictEnd is what's compared against other bookings' busy
+			// windows below. When duration conflicts aren't enforced, only
+			// the slot's start instant is checked — not its full estimated
+			// duration — so the slot is only excluded if a technician is
+			// already busy at that exact moment, not for its whole span.
+			conflictEnd := slotEnd
+			if !checkEstimatedDurationConflicts {
+				conflictEnd = slotStart.Add(time.Microsecond)
 			}
 			busy := false
 			for _, bw := range busyByTech[ts.TechnicianID] {
-				if slotStart.Before(bw.to) && slotEnd.After(bw.from) {
+				if slotStart.Before(bw.to) && conflictEnd.After(bw.from) {
 					busy = true
 					break
 				}
@@ -283,13 +302,31 @@ func (r *repository) checkSlotAvailable(ctx context.Context, shopID uuid.UUID, s
 }
 
 func (r *repository) checkSlotAvailableQ(ctx context.Context, q *sqlc.Queries, shopID uuid.UUID, scheduledTime time.Time, durationMins int, excludeBookingID uuid.UUID) (bool, error) {
+	// endTime is the candidate's real job end. scheduleFitEnd is only used to
+	// check the slot starts within the technician's scheduled hours; when
+	// overtime is allowed it collapses to scheduledTime itself, i.e. only the
+	// start needs to fit, the job may run past the technician's schedule end.
 	endTime := scheduledTime.Add(time.Duration(durationMins) * time.Minute)
+	scheduleFitEnd := endTime
+	if allowOvertimeBookings {
+		scheduleFitEnd = scheduledTime
+	}
+	// conflictEnd is what's checked against other bookings' reserved windows.
+	// When duration conflicts aren't enforced, the candidate's own estimated
+	// duration doesn't reserve anything — only its start instant is checked
+	// against other bookings' windows, so it collapses to scheduledTime (plus
+	// a microsecond so an existing booking starting at this exact instant
+	// still correctly counts as a conflict).
+	conflictEnd := endTime
+	if !checkEstimatedDurationConflicts {
+		conflictEnd = scheduledTime.Add(time.Microsecond)
+	}
 	available, err := q.CheckShopSlotAvailable(ctx, sqlc.CheckShopSlotAvailableParams{
 		ShopID:           shopID,
 		ScheduledTime:    scheduledTime,
-		EndTimeOfDay:     endTime,
+		EndTimeOfDay:     scheduleFitEnd,
 		ExcludeBookingID: excludeBookingID,
-		EndTime:          endTime,
+		EndTime:          conflictEnd,
 	})
 	if err != nil {
 		return false, fmt.Errorf("check slot available: %w", err)
@@ -301,13 +338,25 @@ func (r *repository) checkSlotAvailableQ(ctx context.Context, q *sqlc.Queries, s
 // scheduledTime for durationMins, excluding the given bookingID from conflict
 // checks (pass uuid.Nil when no exclusion needed).
 func (r *repository) checkTechnicianAvailableQ(ctx context.Context, q *sqlc.Queries, techID uuid.UUID, scheduledTime time.Time, durationMins int, excludeBookingID uuid.UUID) (bool, error) {
+	// See checkSlotAvailableQ above for why scheduleFitEnd and endTime can
+	// differ when overtime bookings are allowed.
 	endTime := scheduledTime.Add(time.Duration(durationMins) * time.Minute)
+	scheduleFitEnd := endTime
+	if allowOvertimeBookings {
+		scheduleFitEnd = scheduledTime
+	}
+	// See checkSlotAvailableQ above for why conflictEnd can differ from the
+	// candidate's real end time when duration conflicts aren't enforced.
+	conflictEnd := endTime
+	if !checkEstimatedDurationConflicts {
+		conflictEnd = scheduledTime.Add(time.Microsecond)
+	}
 	available, err := q.CheckTechnicianAvailable(ctx, sqlc.CheckTechnicianAvailableParams{
 		TechnicianID:     techID,
 		ScheduledTime:    scheduledTime,
-		EndTimeOfDay:     endTime,
+		EndTimeOfDay:     scheduleFitEnd,
 		ExcludeBookingID: excludeBookingID,
-		EndTime:          endTime,
+		EndTime:          conflictEnd,
 	})
 	if err != nil {
 		return false, fmt.Errorf("check technician available: %w", err)

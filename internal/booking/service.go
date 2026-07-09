@@ -52,6 +52,40 @@ type Service interface {
 // scheduled_time, enforced both at creation and when listing available slots.
 const minBookingLeadTime = 15 * time.Minute
 
+// allowOvertimeBookings is a business rule for the whole app, not deployment
+// configuration: when true, a booking may be offered/accepted starting any
+// time before a technician's schedule ends, even if the service's duration
+// would run past that end time — only the start needs to fit. When false,
+// a slot must fully fit within the technician's scheduled hours. Change this
+// constant directly if the business rule changes; it's not meant to vary
+// per environment or per shop.
+const allowOvertimeBookings = true
+
+// checkEstimatedDurationConflicts is a business rule for the whole app: when
+// true, a candidate booking's estimated total service duration is treated as
+// reserved time, so it conflicts with any other booking whose own window
+// overlaps that full span. When false, the estimated duration is not
+// enforced against other bookings at all — a slot only conflicts if its
+// start instant falls inside another booking's already-reserved window,
+// leaving it to the shop owner to judge whether two jobs' real durations
+// will actually collide. Currently false: durations are estimates only, and
+// the owner should decide, not the system. Change this constant directly if
+// the business rule changes.
+const checkEstimatedDurationConflicts = false
+
+// shopLocalTime is the single timezone the whole app currently assumes for
+// every shop — mirrors internal/db/db.go's connection-level
+// RuntimeParams["timezone"] = "Asia/Bangkok" (Cambodia's offset, no DST),
+// which is what makes CheckShopSlotAvailable/CheckTechnicianAvailable's
+// ::time casts correct. GetAvailableSlots does its own Go-side arithmetic
+// instead of going through Postgres, so it must use this same offset
+// explicitly or its slot times silently drift out of sync with the DB
+// checks. A fixed offset (not time.LoadLocation) is used so this doesn't
+// depend on the host having IANA tzdata installed. If the app ever supports
+// shops outside Cambodia, this is the one place (plus db.go) to generalize
+// into a per-shop timezone.
+var shopLocalTime = time.FixedZone("+07:00", 7*60*60)
+
 type service struct {
 	repo   Repository
 	hub    *notification.Hub
@@ -899,7 +933,7 @@ func (s *service) CancelMyBooking(ctx context.Context, customerID, bookingID uui
 }
 
 func (s *service) RescheduleDirectly(ctx context.Context, customerID, bookingID uuid.UUID, newTime time.Time) error {
-	if err := validation.ValidateFutureTime(newTime, "scheduled_time", time.Hour, "1 hour"); err != nil {
+	if err := validation.ValidateFutureTime(newTime, "scheduled_time", minBookingLeadTime, "15 minutes"); err != nil {
 		return err
 	}
 	ownerUserID, err := s.repo.RescheduleDirectly(ctx, bookingID, customerID, newTime)
@@ -924,7 +958,7 @@ func (s *service) RescheduleDirectly(ctx context.Context, customerID, bookingID 
 }
 
 func (s *service) CreateCustomerRescheduleRequest(ctx context.Context, customerID, bookingID uuid.UUID, proposedTime time.Time, reason string) (*RescheduleInfo, error) {
-	if err := validation.ValidateFutureTime(proposedTime, "proposed_time", 4*time.Hour, "4 hours"); err != nil {
+	if err := validation.ValidateFutureTime(proposedTime, "proposed_time", minBookingLeadTime, "15 minutes"); err != nil {
 		return nil, err
 	}
 	reason, err := validation.ValidateOptionalBookingReason(reason)
@@ -1427,7 +1461,7 @@ func (s *service) AssignTechnician(ctx context.Context, ownerID, bookingID uuid.
 }
 
 func (s *service) CreateOwnerRescheduleRequest(ctx context.Context, ownerID, bookingID uuid.UUID, proposedTime time.Time, reason string) (*RescheduleInfo, error) {
-	if err := validation.ValidateFutureTime(proposedTime, "proposed_time", 4*time.Hour, "4 hours"); err != nil {
+	if err := validation.ValidateFutureTime(proposedTime, "proposed_time", minBookingLeadTime, "15 minutes"); err != nil {
 		return nil, err
 	}
 	reason, err := validation.ValidateOptionalBookingReason(reason)

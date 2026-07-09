@@ -91,8 +91,9 @@ func (h *Handler) getAvailableSlots(c *gin.Context) {
 	}
 
 	// minLeadMinutes lets a caller request a stricter lead time than the
-	// 15-minute default used for fresh bookings — e.g. reschedule flows,
-	// which require 1-4 hours of notice depending on the action — so the
+	// 15-minute default used for fresh bookings. Reschedule flows currently
+	// use that same 15-minute default too, but this stays overridable in
+	// case a reschedule path ever needs a stricter minimum again — so the
 	// slot list shown never offers a time the submit step would reject.
 	minLeadMinutes := 0
 	if raw := c.Query("min_lead_minutes"); raw != "" {
@@ -136,7 +137,10 @@ func (h *Handler) getAvailableSlots(c *gin.Context) {
 	result := make([]AvailableSlot, 0, len(slots))
 	for _, t := range slots {
 		result = append(result, AvailableSlot{
-			Time:     t.UTC().Format("15:04"),
+			// Time is the shop-local wall-clock label shown in the picker;
+			// DateTime is the true instant sent back on booking creation —
+			// these must use different zones on the same underlying t.
+			Time:     t.In(shopLocalTime).Format("15:04"),
 			DateTime: t.UTC().Format(time.RFC3339),
 		})
 	}
